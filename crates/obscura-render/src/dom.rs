@@ -565,6 +565,7 @@ pub enum TreeStyleMutation {
     Remove {
         node: NodeId,
         old_parent: NodeId,
+        had_next_element_sibling: bool,
     },
     Text {
         node: NodeId,
@@ -656,6 +657,10 @@ pub(crate) struct ScrollTree {
     /// expose real `scrollWidth`/`scrollHeight`, although only an actual scroll
     /// container receives a `ScrollId` and can change its offset.
     pub node_content_size: Vec<Option<(f32, f32)>>,
+    /// Per-node visual overflow bounds in document coordinates from the same
+    /// bottom-up pass that populates `node_content_size`, retained so isolated
+    /// out-of-flow patches can refresh ancestor `node_content_size` in O(depth).
+    pub overflow_bounds: Vec<Option<Rect>>,
     /// Area whose content movement applies to this node's own box. A scroll
     /// container's border/background therefore retain the parent's owner,
     /// while its descendants use the container itself.
@@ -713,6 +718,11 @@ struct StickyFrame {
 }
 
 impl StickyLayout {
+    #[cfg(feature = "paint")]
+    pub(crate) fn affects_node(&self, id: NodeId) -> bool {
+        self.owners.contains_key(&id) || self.clip_owners.contains_key(&id)
+    }
+
     fn frame_offsets(
         &self,
         viewport: (f32, f32),
@@ -1491,6 +1501,7 @@ impl DomLayout {
             containers,
             node_container,
             node_content_size,
+            overflow_bounds,
             movement_owner,
         }
     }
@@ -1768,6 +1779,2753 @@ impl DomLayout {
 
         layout
     }
+
+    /// Incrementally patch one or more isolated out-of-flow (`position: fixed`
+    /// or `position: absolute` with explicit insets or statically positioned
+    /// inside an LTR block container) subtrees without rebuilding the document
+    /// Taffy tree or text shaping engine.
+    ///
+    /// Returns `true` only when every selector, overflow, scroll-topology,
+    /// animation, and resource invariant is proven locally and the patch has
+    /// been committed atomically. Otherwise leaves `self` and all caller state
+    /// unchanged and returns `false` so the caller falls back to full layout.
+    #[cfg(feature = "paint")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_patch_isolated_out_of_flow_subtrees(
+        &mut self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        stylesheet_cache: &mut crate::css::StylesheetCache,
+        mutations: &[RetainedStyleMutation],
+        animation_sample: crate::AnimationSample,
+        animation_timeline: &crate::AnimationTimelineState,
+        has_query_containers: bool,
+        content_size: (f32, f32),
+        viewport_fixed: &mut HashSet<NodeId>,
+        sticky: &StickyLayout,
+        scroll_tree: &mut ScrollTree,
+        has_selected_image: impl Fn(NodeId) -> bool,
+    ) -> bool {
+        const MAX_MUTATIONS: usize = 256;
+        const MAX_ROOTS: usize = 16;
+        const MAX_SUBTREE_NODES: usize = 128;
+
+        if tree.has_shadow_roots() || mutations.is_empty() || mutations.len() > MAX_MUTATIONS {
+            return false;
+        }
+        // Reject resource, animation, or full-invalidation attribute writes up front.
+        for mutation in mutations {
+            match mutation {
+                RetainedStyleMutation::Resource
+                | RetainedStyleMutation::Animation { .. }
+                | RetainedStyleMutation::WaapiAnimation { .. } => return false,
+                RetainedStyleMutation::Attribute(attr) => {
+                    if tree.is_connected(attr.node)
+                        && retained_attribute_mutation_kind(tree, attr.node, &attr.name)
+                            == RetainedAttributeMutationKind::Full
+                    {
+                        return false;
+                    }
+                }
+                RetainedStyleMutation::Tree(_) => {}
+            }
+        }
+        let Some(sheet) = stylesheet_cache.get_for_unchanged_sources(
+            tree,
+            viewport,
+            crate::CssMediaType::Screen,
+        ) else {
+            return false;
+        };
+        if sheet.has_style_container_queries()
+            || (sheet.has_geometry_container_queries() && has_query_containers)
+        {
+            return false;
+        }
+        let Some(root_id) = tree
+            .children(tree.document())
+            .into_iter()
+            .find(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()))
+        else {
+            return false;
+        };
+        if !self.styles.contains_key(&root_id) {
+            return false;
+        }
+        let is_root_or_body = |id: NodeId| -> bool {
+            id == root_id
+                || id == tree.document()
+                || tree.borrow_node(id).is_some_and(|node| {
+                    node.as_element()
+                        .is_some_and(|el| el.local.as_ref() == "body")
+                })
+        };
+        let is_prev_oof_root = |id: NodeId| -> bool {
+            !is_root_or_body(id)
+                && self.styles.get(&id).is_some_and(|style| {
+                    matches!(style.position, Some(taffy::Position::Absolute))
+                        && !style.display_contents
+                        && style.display != crate::Display::None
+                })
+        };
+        let nearest_prev_oof_ancestor = |start: NodeId| -> Option<NodeId> {
+            let mut cur = Some(start);
+            while let Some(id) = cur {
+                if is_root_or_body(id) {
+                    return None;
+                }
+                if is_prev_oof_root(id) {
+                    return Some(id);
+                }
+                cur = rendered_parent(tree, id);
+            }
+            None
+        };
+        let subtree_within_limit = |root: NodeId, limit: usize| -> bool {
+            let mut count = 0usize;
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                count += 1;
+                if count > limit {
+                    return false;
+                }
+                for child in rendered_children(tree, id) {
+                    stack.push(child);
+                }
+            }
+            true
+        };
+        let resolve_connected_live_root = |start: NodeId| -> Option<NodeId> {
+            let start_is_element = tree
+                .borrow_node(start)
+                .is_some_and(|node| node.is_element());
+            if start_is_element && self.styles.contains_key(&start) {
+                return nearest_prev_oof_ancestor(start);
+            }
+            if !start_is_element {
+                let parent = rendered_parent(tree, start)?;
+                if self.styles.contains_key(&parent) {
+                    return nearest_prev_oof_ancestor(parent);
+                }
+                // Text node inside a newly inserted element chain: climb to the
+                // topmost newly inserted element whose parent is already styled.
+                let mut cur = parent;
+                loop {
+                    let p = rendered_parent(tree, cur)?;
+                    if self.styles.contains_key(&p) {
+                        if let Some(anc) = nearest_prev_oof_ancestor(p) {
+                            if subtree_within_limit(anc, MAX_SUBTREE_NODES) {
+                                return Some(anc);
+                            }
+                        }
+                        return (!is_root_or_body(cur)).then_some(cur);
+                    }
+                    cur = p;
+                }
+            }
+            // Newly inserted element (`!self.styles.contains_key(&start)`).
+            let mut cur = start;
+            loop {
+                let p = rendered_parent(tree, cur)?;
+                if self.styles.contains_key(&p) {
+                    if let Some(anc) = nearest_prev_oof_ancestor(p) {
+                        if subtree_within_limit(anc, MAX_SUBTREE_NODES) {
+                            return Some(anc);
+                        }
+                    }
+                    return (!is_root_or_body(cur)).then_some(cur);
+                }
+                cur = p;
+            }
+        };
+
+        // Phase B: Discover candidate live_roots and removed_roots.
+        let mut live_roots_set: HashSet<NodeId> = HashSet::new();
+        let mut removed_roots: HashMap<NodeId, NodeId> = HashMap::new(); // node -> old_parent
+        let mut detached_removes: Vec<(NodeId, NodeId)> = Vec::new();
+        let mut reparent_checks: Vec<(NodeId, NodeId)> = Vec::new(); // (old_parent, node)
+
+        for mutation in mutations {
+            match mutation {
+                RetainedStyleMutation::Attribute(attr) => {
+                    if !tree.is_connected(attr.node) {
+                        continue;
+                    }
+                    let Some(root) = resolve_connected_live_root(attr.node) else {
+                        return false;
+                    };
+                    live_roots_set.insert(root);
+                }
+                RetainedStyleMutation::Tree(TreeStyleMutation::Insert {
+                    node,
+                    old_parent,
+                    new_parent: _,
+                }) => {
+                    if tree.is_connected(*node) {
+                        let Some(root) = resolve_connected_live_root(*node) else {
+                            return false;
+                        };
+                        live_roots_set.insert(root);
+                        if let Some(op) = *old_parent {
+                            reparent_checks.push((op, *node));
+                        }
+                    } else if let Some(op) = *old_parent {
+                        detached_removes.push((*node, op));
+                    }
+                }
+                RetainedStyleMutation::Tree(TreeStyleMutation::Remove {
+                    node,
+                    old_parent,
+                    ..
+                }) => {
+                    if tree.is_connected(*node) {
+                        // Removed then re-inserted elsewhere: treat as reparent.
+                        reparent_checks.push((*old_parent, *node));
+                    } else {
+                        detached_removes.push((*node, *old_parent));
+                    }
+                }
+                RetainedStyleMutation::Tree(TreeStyleMutation::Text { node, parent }) => {
+                    if !tree.is_connected(*node) {
+                        continue;
+                    }
+                    let target = parent.unwrap_or(*node);
+                    let Some(root) = resolve_connected_live_root(target) else {
+                        return false;
+                    };
+                    live_roots_set.insert(root);
+                }
+                _ => return false,
+            }
+        }
+
+        // Classify detached removals: either a removal inside a connected OOF
+        // ancestor (which becomes a live_root), a top-level OOF root removal
+        // (which joins removed_roots), or a removal inside another detached node.
+        for &(node, old_parent) in &detached_removes {
+            if tree.is_connected(old_parent) {
+                if let Some(anc) = nearest_prev_oof_ancestor(old_parent) {
+                    live_roots_set.insert(anc);
+                } else if is_prev_oof_root(node) {
+                    removed_roots.insert(node, old_parent);
+                } else if self.styles.contains_key(&node)
+                    || self.rects.contains_key(&node)
+                    || self.text_runs.contains_key(&node)
+                    || self.word_ifc_items.contains_key(&node)
+                {
+                    // Removing a previously laid-out non-OOF element or text
+                    // node from an in-flow parent cannot be patched locally.
+                    return false;
+                } else {
+                    // A brand-new text or transient node removed from an in-flow
+                    // parent can still change inline layout unless it never had
+                    // layout; check that `node` was truly never laid out. If a
+                    // text node was removed from an in-flow parent that had a
+                    // shaped IFC, `node` would not be in `self.styles` or
+                    // `self.text_runs`! Bail out unless `old_parent` is never
+                    // in layout.
+                    if self.styles.contains_key(&old_parent) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Coalesce nested live_roots (if A is an ancestor of B, drop B).
+        let live_roots: Vec<NodeId> = live_roots_set
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                !tree
+                    .ancestors(candidate)
+                    .into_iter()
+                    .any(|anc| anc != candidate && live_roots_set.contains(&anc))
+            })
+            .collect();
+        if live_roots.len() + removed_roots.len() > MAX_ROOTS {
+            return false;
+        }
+        // Reject cross-root reparenting: every reparented node's old_parent
+        // must belong to the same live_root as the node itself.
+        let mut live_root_subtrees: Vec<(NodeId, Vec<NodeId>)> = Vec::with_capacity(live_roots.len());
+        let mut live_node_to_root: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut total_live_nodes = 0usize;
+        for &m in &live_roots {
+            if is_root_or_body(m) || !tree.is_connected(m) {
+                return false;
+            }
+            let mut nodes = Vec::new();
+            let mut stack = vec![m];
+            while let Some(id) = stack.pop() {
+                total_live_nodes += 1;
+                if total_live_nodes > MAX_SUBTREE_NODES {
+                    return false;
+                }
+                nodes.push(id);
+                live_node_to_root.insert(id, m);
+                for child in rendered_children(tree, id).into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            live_root_subtrees.push((m, nodes));
+        }
+        for &(old_parent, node) in &reparent_checks {
+            let Some(&dest_root) = live_node_to_root.get(&node) else {
+                return false;
+            };
+            if live_node_to_root.get(&old_parent).copied() != Some(dest_root) {
+                return false;
+            }
+        }
+
+        // Collect all detached nodes to purge and associate every detached
+        // removal with either a removed_root or a live_root (accounting check).
+        let mut detached_owner: HashMap<NodeId, NodeId> = HashMap::new(); // node -> root (removed or live)
+        let mut detached_purge_nodes: HashSet<NodeId> = HashSet::new();
+        let mut pending_detached: Vec<(NodeId, NodeId)> = Vec::new();
+        for &(node, old_parent) in &detached_removes {
+            if removed_roots.contains_key(&node) {
+                for id in std::iter::once(node).chain(tree.descendants(node)) {
+                    detached_owner.insert(id, node);
+                    detached_purge_nodes.insert(id);
+                }
+            } else if let Some(&live_root) = live_node_to_root.get(&old_parent) {
+                for id in std::iter::once(node).chain(tree.descendants(node)) {
+                    detached_owner.insert(id, live_root);
+                    detached_purge_nodes.insert(id);
+                }
+            } else if !tree.is_connected(old_parent) {
+                pending_detached.push((node, old_parent));
+            } else {
+                return false;
+            }
+        }
+        // Resolve nested removals inside already-detached subtrees.
+        loop {
+            let before = pending_detached.len();
+            let mut still_pending = Vec::new();
+            for (node, old_parent) in pending_detached {
+                if let Some(&owner) = detached_owner.get(&old_parent) {
+                    for id in std::iter::once(node).chain(tree.descendants(node)) {
+                        detached_owner.insert(id, owner);
+                        detached_purge_nodes.insert(id);
+                    }
+                } else {
+                    still_pending.push((node, old_parent));
+                }
+            }
+            pending_detached = still_pending;
+            if pending_detached.is_empty() {
+                break;
+            }
+            if pending_detached.len() == before {
+                // Unaccounted detached removal: check if any of those nodes
+                // ever existed in the previous layout; if so, bail out.
+                for (node, old_parent) in &pending_detached {
+                    if self.styles.contains_key(node)
+                        || self.rects.contains_key(node)
+                        || self.styles.contains_key(old_parent)
+                    {
+                        return false;
+                    }
+                }
+                break;
+            }
+        }
+
+        // Phase C: Selector isolation via retained_style_plan (excluding
+        // context-chain ancestors, which Phase E re-cascades locally along
+        // each live root's ancestor path without mutating self.styles).
+        let RetainedStylePlan::Reuse {
+            dirty,
+            has_animation_damage: false,
+        } = retained_style_plan_internal(tree, &sheet, mutations, false)
+        else {
+            return false;
+        };
+        for &d in &dirty {
+            if tree.is_connected(d) && !live_node_to_root.contains_key(&d) {
+                return false;
+            }
+        }
+
+        // Reject if any WAAPI animation targets a node in our roots/detached set.
+        let waapi_nodes = animation_timeline.waapi_nodes();
+        if !waapi_nodes.is_empty() {
+            for &wn in &waapi_nodes {
+                if live_node_to_root.contains_key(&wn) || detached_purge_nodes.contains(&wn) {
+                    return false;
+                }
+            }
+        }
+
+        // Phase D: Old-state purity & non-overflow check for removed_roots and
+        // already-mounted live_roots.
+        let mut old_nodes_by_root: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for (&r, _) in &removed_roots {
+            old_nodes_by_root.entry(r).or_default();
+        }
+        for (m, nodes) in &live_root_subtrees {
+            if self.styles.contains_key(m) {
+                let entry = old_nodes_by_root.entry(*m).or_default();
+                for &u in nodes {
+                    if self.styles.contains_key(&u)
+                        || self.rects.contains_key(&u)
+                        || self.text_runs.contains_key(&u)
+                        || self.clip_rects.contains_key(&u)
+                    {
+                        entry.push(u);
+                    }
+                }
+            }
+        }
+        for (&id, &owner) in &detached_owner {
+            if let Some(entry) = old_nodes_by_root.get_mut(&owner) {
+                entry.push(id);
+            }
+        }
+
+        let check_old_root_purity_and_bounds = |root: NodeId, old_parent: NodeId| -> bool {
+            if !is_prev_oof_root(root) || !tree.is_connected(old_parent) {
+                return false;
+            }
+            if sticky.affects_node(old_parent) {
+                return false;
+            }
+            // Reject inline, display:contents, or multi-column parents:
+            // inline/contents wrappers can participate in an ancestor IFC or
+            // flex/grid flattening, and multicol parents flip
+            // atomic_multicol_children when OOF children are added or removed.
+            let Some(old_parent_style) = self.styles.get(&old_parent) else {
+                return false;
+            };
+            if old_parent_style.ignores_used_box_sizes()
+                || old_parent_style.display_contents
+                || old_parent_style.column_count.is_some_and(|c| c > 1)
+            {
+                return false;
+            }
+            // Flex containers in build() inspect all DOM children (including
+            // out-of-flow ones) for main-axis auto margins, and block parents
+            // inspect child.float for float-block routing.
+            let Some(old_root_style) = self.styles.get(&root) else {
+                return false;
+            };
+            let old_has_auto_inset = (old_root_style.inset[0].is_none()
+                && old_root_style.inset[2].is_none())
+                || (old_root_style.inset[1].is_none() && old_root_style.inset[3].is_none());
+            if old_root_style.float.is_some()
+                || (old_root_style.static_position_inline && old_has_auto_inset)
+                || (old_parent_style.display == crate::Display::Flex
+                    && old_root_style.margin_auto.iter().any(|&a| a))
+            {
+                return false;
+            }
+            let Some(old_nodes) = old_nodes_by_root.get(&root) else {
+                return false;
+            };
+            let mut old_subtree_union: Option<Rect> = None;
+            for &u in old_nodes {
+                if sticky.affects_node(u) || has_selected_image(u) {
+                    return false;
+                }
+                if let Some(style) = self.styles.get(&u) {
+                    if style.animation_name.is_some()
+                        || style.waapi_sample_state.is_some()
+                        || style.before_content.is_some()
+                        || style.after_content.is_some()
+                        || style.before_pseudo.is_some()
+                        || style.after_pseudo.is_some()
+                        || style.content_image.is_some()
+                        || style.position_sticky
+                        || !style.counter_reset.is_empty()
+                        || !style.counter_increment.is_empty()
+                        || !style.counter_set.is_empty()
+                    {
+                        return false;
+                    }
+                }
+                if let Some(rect) = self.rects.get(&u).copied() {
+                    let visual = self
+                        .transforms
+                        .get(&u)
+                        .copied()
+                        .map(|t| t.map_rect(rect))
+                        .unwrap_or(rect);
+                    old_subtree_union =
+                        Some(old_subtree_union.map_or(visual, |acc| acc.union(&visual)));
+                    if self.styles.get(&u).is_some_and(|s| {
+                        s.overflow_scroll_container && !s.overflow_propagated_to_viewport
+                    }) {
+                        if let Some(grid) = self.grid_overflow.get(&u).copied() {
+                            let visual_grid = self
+                                .transforms
+                                .get(&u)
+                                .copied()
+                                .map(|t| t.map_rect(grid))
+                                .unwrap_or(grid);
+                            old_subtree_union = Some(
+                                old_subtree_union
+                                    .map_or(visual_grid, |acc| acc.union(&visual_grid)),
+                            );
+                        }
+                    }
+                    // Old root content_size invariance check for non-viewport-fixed nodes.
+                    if !viewport_fixed.contains(&u) {
+                        let visible = if let Some(clip) = self.clip_rects.get(&u).and_then(|c| c.as_ref()) {
+                            clip.intersect_rect(&visual)
+                        } else {
+                            Some(visual)
+                        };
+                        if let Some(vis) = visible {
+                            let right_safe = vis.x + vis.width <= viewport.0
+                                || vis.x + vis.width <= content_size.0 - 1.0;
+                            let bottom_safe = vis.y + vis.height <= viewport.1
+                                || vis.y + vis.height <= content_size.1 - 1.0;
+                            if !right_safe || !bottom_safe {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(old_ov) = old_subtree_union {
+                let contrib = clipped_child_overflow_contribution(
+                    root,
+                    old_ov,
+                    &self.styles,
+                    &self.rects,
+                    &self.transforms,
+                );
+                if !overflow_contribution_within_scroll_ancestors(
+                    tree,
+                    old_parent,
+                    contrib,
+                    &self.styles,
+                    &self.rects,
+                    &self.transforms,
+                    scroll_tree,
+                ) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        for (&r, &old_parent) in &removed_roots {
+            if !check_old_root_purity_and_bounds(r, old_parent) {
+                return false;
+            }
+            // Removing the last non-inline/OOF child from an ordinary
+            // block parent can fold that parent back into a pure-text IFC.
+            if self.ifc_items.contains_key(&old_parent)
+                || crate::inline::is_pure_text_ifc(tree, old_parent, &self.styles)
+            {
+                return false;
+            }
+        }
+        for (m, _) in &live_root_subtrees {
+            if self.styles.contains_key(m) {
+                let Some(parent) = rendered_parent(tree, *m) else {
+                    return false;
+                };
+                if !check_old_root_purity_and_bounds(*m, parent) {
+                    return false;
+                }
+            } else if let Some(parent) = rendered_parent(tree, *m) {
+                // Mounting a new OOF child under a pure-text IFC parent
+                // unfolds that parent out of its collapsed cosmic-text leaf.
+                if self.ifc_items.contains_key(&parent) {
+                    return false;
+                }
+            }
+        }
+
+        // Phase E: Local cascade, style purity, and top-down style pass for live_roots.
+        let initial_cb = initial_containing_block(
+            viewport,
+            self.styles
+                .get(&root_id)
+                .map_or(0, |style| style.scrollbar_gutters),
+        );
+        let initial_cb_width = initial_cb.width;
+        let vw = viewport.0 / 100.0;
+        let vh = viewport.1 / 100.0;
+
+        let mut local_styles: HashMap<NodeId, crate::LayoutStyle> = HashMap::new();
+        let mut local_custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>> =
+            HashMap::new();
+        let mut reused_walk_filter: HashSet<NodeId> = HashSet::new();
+        let mut local_fresh: HashSet<NodeId> = HashSet::new();
+        let empty_shadow_sheets: HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>> =
+            HashMap::new();
+        let mut local_timeline = crate::AnimationTimelineState::default();
+        let quirks_mode = tree.is_quirks();
+
+        // Record each live root's ancestor chain (root_id ..= parent) and parent info.
+        let mut root_ancestors: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for (m, nodes) in &live_root_subtrees {
+            let Some(parent) = rendered_parent(tree, *m) else {
+                return false;
+            };
+            if sticky.affects_node(parent) {
+                return false;
+            }
+            let ancestors: Vec<NodeId> = tree
+                .ancestors(*m)
+                .into_iter()
+                .rev()
+                .filter(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()))
+                .collect();
+            if ancestors.first().copied() != Some(root_id) || ancestors.last().copied() != Some(parent) {
+                return false;
+            }
+            let mut matcher = tree.matcher();
+            let mut ancestor_props = std::rc::Rc::new(HashMap::new());
+            let mut inherited_cell_padding: Option<f32> = None;
+            let mut inherited_color_scheme_dark = false;
+            let mut no_evaluator = None;
+            for (anc_idx, &anc) in ancestors.iter().enumerate() {
+                let Some(prev_anc_style) = self.styles.get(&anc) else {
+                    return false;
+                };
+                if prev_anc_style.display == crate::Display::None {
+                    return false;
+                }
+                // Do not re-cascade animated ancestors against an empty
+                // timeline (which would reset active/paused/forwards animations).
+                if prev_anc_style.animation_name.is_some()
+                    || prev_anc_style.waapi_sample_state.is_some()
+                    || waapi_nodes.contains(&anc)
+                {
+                    return false;
+                }
+                // Verify every ancestor->child edge is actually rendered
+                // (e.g., rejects closed <details> non-<summary> descendants).
+                let next_child = if anc_idx + 1 < ancestors.len() {
+                    ancestors[anc_idx + 1]
+                } else {
+                    *m
+                };
+                if !rendered_children(tree, anc).contains(&next_child) {
+                    return false;
+                }
+                reused_walk_filter.insert(anc);
+                local_fresh.insert(anc);
+                if local_styles.contains_key(&anc) {
+                    ancestor_props = local_custom_properties
+                        .get(&anc)
+                        .cloned()
+                        .unwrap_or_else(|| std::rc::Rc::new(HashMap::new()));
+                    if let Some(table_padding) = tree.with_node(anc, |node| {
+                        let el = node.as_element()?;
+                        (el.local.as_ref() == "table").then(|| {
+                            node.get_attribute("cellpadding")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v >= 0.0)
+                        })
+                    }).flatten() {
+                        inherited_cell_padding = table_padding;
+                    }
+                    inherited_color_scheme_dark = local_styles
+                        .get(&anc)
+                        .is_some_and(|s| s.color_scheme_dark);
+                } else {
+                    let Some((next_props, next_cell_padding, next_dark, _)) = cascade_node_style(
+                        tree,
+                        anc,
+                        &sheet,
+                        &sheet,
+                        &empty_shadow_sheets,
+                        &mut matcher,
+                        &mut local_styles,
+                        &mut local_custom_properties,
+                        &ancestor_props,
+                        &mut no_evaluator,
+                        quirks_mode,
+                        viewport,
+                        animation_sample,
+                        &mut local_timeline,
+                        inherited_cell_padding,
+                        inherited_color_scheme_dark,
+                        None,
+                        false,
+                    ) else {
+                        return false;
+                    };
+                    ancestor_props = next_props;
+                    inherited_cell_padding = next_cell_padding;
+                    inherited_color_scheme_dark = next_dark;
+                }
+                matcher.push_ancestor(tree, anc);
+            }
+            for &u in nodes {
+                reused_walk_filter.insert(u);
+                local_fresh.insert(u);
+                if has_selected_image(u) {
+                    return false;
+                }
+                // Check tag purity and emoji requirement for text nodes.
+                let node_ok = tree.with_node(u, |node| match &node.data {
+                    obscura_dom::tree::NodeData::Element { name, .. } => {
+                        !is_disallowed_isolated_oof_tag(name.local.as_ref())
+                    }
+                    obscura_dom::tree::NodeData::Text { contents } => {
+                        self.text_engine.has_emoji_font()
+                            || !crate::inline::text_may_need_emoji_font(contents)
+                    }
+                    _ => true,
+                }).unwrap_or(false);
+                if !node_ok {
+                    return false;
+                }
+            }
+
+            cascade_walk(
+                tree,
+                *m,
+                &sheet,
+                &sheet,
+                &empty_shadow_sheets,
+                &mut matcher,
+                &mut local_styles,
+                &mut local_custom_properties,
+                &ancestor_props,
+                &mut no_evaluator,
+                quirks_mode,
+                viewport,
+                animation_sample,
+                &mut local_timeline,
+                inherited_cell_padding,
+                inherited_color_scheme_dark,
+                None,
+            );
+            root_ancestors.insert(*m, ancestors);
+        }
+
+        // Run exact top-down inheritance & length resolution on ancestor paths
+        // (reused) + live_roots subtrees (fresh).
+        let mut local_definite_height_nodes = HashSet::new();
+        let root_fs = if !live_root_subtrees.is_empty() {
+            run_top_down_style_pass(
+                tree,
+                Some(root_id),
+                viewport,
+                Some(&local_fresh),
+                Some(&reused_walk_filter),
+                &mut local_styles,
+                &mut local_definite_height_nodes,
+            )
+        } else {
+            self.styles
+                .get(&root_id)
+                .and_then(|style| style.font_size)
+                .unwrap_or(16.0)
+        };
+
+        // Post-top-down style purity check on every live_root and its descendants.
+        let mut static_positions_for_roots: HashMap<NodeId, (Option<f32>, Option<f32>)> =
+            HashMap::new();
+        for (m, nodes) in &live_root_subtrees {
+            let Some(m_style) = local_styles.get(m) else {
+                return false;
+            };
+            if !matches!(m_style.position, Some(taffy::Position::Absolute))
+                || m_style.display_contents
+                || m_style.display == crate::Display::None
+            {
+                return false;
+            }
+            // Reject inline, display:contents, or multi-column parents, flex
+            // parents with auto-margin OOF children, and OOF roots with float.
+            let m_parent = *root_ancestors[m].last().expect("parent ancestor");
+            let Some(m_parent_style) = self.styles.get(&m_parent) else {
+                return false;
+            };
+            if m_parent_style.ignores_used_box_sizes()
+                || m_parent_style.display_contents
+                || m_parent_style.column_count.is_some_and(|c| c > 1)
+                || m_style.float.is_some()
+                || (m_parent_style.display == crate::Display::Flex
+                    && m_style.margin_auto.iter().any(|&a| a))
+            {
+                return false;
+            }
+            let has_block_inset = m_style.inset[0].is_some() || m_style.inset[2].is_some();
+            let has_inline_inset = m_style.inset[1].is_some() || m_style.inset[3].is_some();
+            if !has_block_inset || !has_inline_inset {
+                let Some(static_pos) = resolve_isolated_oof_static_position(
+                    tree,
+                    self,
+                    *m,
+                    m_parent,
+                    m_style,
+                    &live_node_to_root,
+                    !has_inline_inset,
+                    !has_block_inset,
+                ) else {
+                    return false;
+                };
+                static_positions_for_roots.insert(*m, static_pos);
+            }
+            for &u in nodes {
+                let Some(style) = local_styles.get(&u) else {
+                    continue;
+                };
+                if style.animation_name.is_some()
+                    || style.waapi_sample_state.is_some()
+                    || style.before_content.is_some()
+                    || style.after_content.is_some()
+                    || style.before_pseudo.is_some()
+                    || style.after_pseudo.is_some()
+                    || style.content_image.is_some()
+                    || style.position_sticky
+                    || style.is_table_box
+                    || style.is_table_cell_box
+                    || style.table_row_display.is_some()
+                    || !style.counter_reset.is_empty()
+                    || !style.counter_increment.is_empty()
+                    || !style.counter_set.is_empty()
+                    || style.container_type != crate::ContainerType::Normal
+                    || !style.container_names.is_empty()
+                {
+                    return false;
+                }
+                // Reject uncaptured nested `position: fixed` descendants whose
+                // containing block would escape `M`.
+                if u != *m && style.position_fixed {
+                    let mut captured = false;
+                    let mut cur = rendered_parent(tree, u);
+                    while let Some(anc) = cur {
+                        if local_styles
+                            .get(&anc)
+                            .is_some_and(|s| s.establishes_positioning_containing_block())
+                        {
+                            captured = true;
+                            break;
+                        }
+                        if anc == *m {
+                            break;
+                        }
+                        cur = rendered_parent(tree, anc);
+                    }
+                    if !captured {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Local post-top-down style normalizations matching finish_layout_dom_once.
+        for (m, nodes) in &live_root_subtrees {
+            resolve_grid_areas(tree, *m, &mut local_styles);
+            let item_parents: Vec<NodeId> = nodes
+                .iter()
+                .copied()
+                .filter(|id| {
+                    local_styles.get(id).is_some_and(|s| {
+                        s.display == crate::Display::Grid
+                            || (s.display == crate::Display::Flex && !s.internal_flex_container)
+                    })
+                })
+                .collect();
+            for pid in item_parents {
+                blockify_layout_children(tree, pid, &mut local_styles);
+            }
+            // Also apply intrinsic auto-height column-flex zero-basis
+            // normalization on the parent -> M edge when parent is such a container.
+            let m_parent = *root_ancestors[m].last().expect("parent ancestor");
+            if local_styles.get(&m_parent).is_some_and(|style| {
+                style.display == crate::Display::Flex
+                    && style.flex_direction == Some(taffy::FlexDirection::Column)
+                    && style.height == crate::Dimension::Auto
+            }) {
+                if let Some(style) = local_styles.get_mut(m) {
+                    let zero_basis = matches!(
+                        style.flex_basis,
+                        crate::Dimension::Px(value) | crate::Dimension::Percent(value)
+                            if value == 0.0
+                    ) || style
+                        .flex_basis_calc
+                        .as_ref()
+                        .is_some_and(|calc| calc.fixed_flex_basis() == Some(0.0));
+                    if zero_basis
+                        && style.height == crate::Dimension::Auto
+                        && style.min_height == crate::Dimension::Auto
+                    {
+                        style.flex_basis = crate::Dimension::Auto;
+                        style.flex_basis_calc = None;
+                    }
+                }
+            }
+            let intrinsic_column_flex_parents: Vec<NodeId> = nodes
+                .iter()
+                .copied()
+                .filter(|id| {
+                    local_styles.get(id).is_some_and(|style| {
+                        style.display == crate::Display::Flex
+                            && style.flex_direction == Some(taffy::FlexDirection::Column)
+                            && style.height == crate::Dimension::Auto
+                    })
+                })
+                .collect();
+            for parent in intrinsic_column_flex_parents {
+                for child in tree.children(parent) {
+                    let Some(style) = local_styles.get_mut(&child) else {
+                        continue;
+                    };
+                    let zero_basis = matches!(
+                        style.flex_basis,
+                        crate::Dimension::Px(value) | crate::Dimension::Percent(value)
+                            if value == 0.0
+                    ) || style
+                        .flex_basis_calc
+                        .as_ref()
+                        .is_some_and(|calc| calc.fixed_flex_basis() == Some(0.0));
+                    if zero_basis
+                        && style.height == crate::Dimension::Auto
+                        && style.min_height == crate::Dimension::Auto
+                    {
+                        style.flex_basis = crate::Dimension::Auto;
+                        style.flex_basis_calc = None;
+                    }
+                }
+            }
+            for &u in nodes {
+                if let Some(style) = local_styles.get_mut(&u) {
+                    if matches!(style.position, Some(taffy::Position::Absolute))
+                        || style.float.is_some()
+                    {
+                        crate::blockify_outer_display(style);
+                    }
+                }
+            }
+        }
+
+        // Phase F: Build and lay out each live_root in its own mini-TaffyTree,
+        // reusing `self.text_engine` in-place (releasing newly allocated items
+        // on any bail-out).
+        struct PatchedRootResult {
+            root: NodeId,
+            parent: NodeId,
+            nodes: Vec<NodeId>,
+            rects: HashMap<NodeId, Rect>,
+            grid_overflow: HashMap<NodeId, Rect>,
+            inline_fragments: HashMap<NodeId, Vec<Rect>>,
+            clip_rects: HashMap<NodeId, Option<OverflowClip>>,
+            translates: HashMap<NodeId, (f32, f32)>,
+            transforms: HashMap<NodeId, crate::Affine2>,
+            text_runs: HashMap<NodeId, Vec<(Rect, String)>>,
+            ifc_items: IfcRegistry,
+            viewport_fixed: HashSet<NodeId>,
+            overflow_bounds: HashMap<NodeId, Rect>,
+            node_content_size: HashMap<NodeId, (f32, f32)>,
+            movement_owner_relative: Vec<(NodeId, Option<usize>)>, // None => inherit parent, Some(local_container_idx)
+            starts_viewport_fixed: bool,
+            containers: Vec<(NodeId, Option<usize>, (f32, f32), (f32, f32), (f32, f32))>, // (node, local_parent_idx, client, content, max_offset)
+            reuse_existing_sids: Option<Vec<ScrollId>>,
+        }
+
+        let mut patched_roots: Vec<PatchedRootResult> = Vec::with_capacity(live_root_subtrees.len());
+        let rollback_patched_roots =
+            |engine: &mut crate::inline::TextEngine, roots: &[PatchedRootResult]| {
+                for r in roots {
+                    release_ifc_registry(engine, &r.ifc_items);
+                }
+            };
+
+        for (m, nodes) in &live_root_subtrees {
+            let m = *m;
+            let ancestors = &root_ancestors[&m];
+            let parent = *ancestors.last().expect("parent ancestor");
+            let m_style = local_styles.get(&m).expect("live root style");
+
+            // Resolve M's containing block (either nearest positioned/transformed
+            // ancestor or ICB).
+            let mut cb_node: Option<NodeId> = None;
+            let mut ancestor_has_fixed_cb = false;
+            for &anc in ancestors {
+                if self
+                    .styles
+                    .get(&anc)
+                    .is_some_and(|s| s.containing_block_triggers != 0)
+                {
+                    ancestor_has_fixed_cb = true;
+                }
+            }
+            for &anc in ancestors.iter().rev() {
+                let Some(anc_style) = self.styles.get(&anc) else {
+                    continue;
+                };
+                let captures = if m_style.position_fixed {
+                    anc_style.establishes_positioning_containing_block()
+                } else {
+                    anc_style.position.is_some()
+                        || anc_style.establishes_positioning_containing_block()
+                };
+                if captures {
+                    // Table-row wrappers have no Taffy box (only synthetic
+                    // rects), ordinary inline elements overwrite self.rects with
+                    // visual font-box height, and display:contents has no box.
+                    if anc_style.table_row_display.is_some()
+                        || anc_style.ignores_used_box_sizes()
+                        || anc_style.display_contents
+                    {
+                        rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                        return false;
+                    }
+                    cb_node = Some(anc);
+                    break;
+                }
+            }
+
+            let (cb_origin, cb_size, cb_border, cb_padding, cb_extra) = if let Some(cb) = cb_node {
+                let (Some(&cb_rect), Some(cb_style)) = (self.rects.get(&cb), self.styles.get(&cb))
+                else {
+                    rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                    return false;
+                };
+                // Grid CBs position absolute children via grid lines/areas,
+                // and RTL / guttered CBs shift inset resolution.
+                if cb_style.display == crate::Display::Grid
+                    || cb_style.direction == Some(taffy::Direction::Rtl)
+                    || cb_style.scrollbar_gutters != 0
+                {
+                    rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                    return false;
+                }
+                let ref_taffy = to_taffy_style(cb_style);
+                (
+                    (cb_rect.x, cb_rect.y),
+                    (cb_rect.width, cb_rect.height),
+                    cb_style.border,
+                    cb_style.padding,
+                    Some((ref_taffy.scrollbar_width, ref_taffy.overflow)),
+                )
+            } else {
+                // ICB sits as a top:0/left:0 absolute child of <html>, so
+                // its document origin includes <html>'s border-box origin + border.
+                let (Some(&root_rect), Some(root_style)) =
+                    (self.rects.get(&root_id), self.styles.get(&root_id))
+                else {
+                    rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                    return false;
+                };
+                (
+                    (
+                        root_rect.x + root_style.border.left,
+                        root_rect.y + root_style.border.top,
+                    ),
+                    (initial_cb_width, viewport.1),
+                    crate::Edges::default(),
+                    crate::Edges::default(),
+                    None,
+                )
+            };
+
+            // Defer cyclic flex inline sizes restricted to M's subtree only.
+            let mut subtree_only_styles: HashMap<NodeId, crate::LayoutStyle> = nodes
+                .iter()
+                .filter_map(|id| local_styles.get(id).map(|s| (*id, s.clone())))
+                .collect();
+            let deferred_cyclic_inline_sizes = defer_cyclic_flex_inline_sizes(
+                tree,
+                &mut subtree_only_styles,
+                root_fs,
+                vw,
+                vh,
+            );
+            for (id, style) in subtree_only_styles {
+                local_styles.insert(id, style);
+            }
+
+            let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
+            let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
+            let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
+            let mut local_ifc_items = IfcRegistry::default();
+
+            let mut cb_taffy_style = taffy::Style {
+                display: taffy::style::Display::Block,
+                box_sizing: taffy::BoxSizing::BorderBox,
+                size: taffy::Size {
+                    width: taffy::Dimension::length(cb_size.0),
+                    height: taffy::Dimension::length(cb_size.1),
+                },
+                border: taffy::Rect {
+                    top: taffy::style::LengthPercentage::length(cb_border.top),
+                    right: taffy::style::LengthPercentage::length(cb_border.right),
+                    bottom: taffy::style::LengthPercentage::length(cb_border.bottom),
+                    left: taffy::style::LengthPercentage::length(cb_border.left),
+                },
+                padding: taffy::Rect {
+                    top: taffy::style::LengthPercentage::length(cb_padding.top),
+                    right: taffy::style::LengthPercentage::length(cb_padding.right),
+                    bottom: taffy::style::LengthPercentage::length(cb_padding.bottom),
+                    left: taffy::style::LengthPercentage::length(cb_padding.left),
+                },
+                ..Default::default()
+            };
+            if let Some((scrollbar_width, overflow)) = cb_extra {
+                cb_taffy_style.scrollbar_width = scrollbar_width;
+                cb_taffy_style.overflow = overflow;
+            }
+            let Ok(cb_taffy) = taffy_tree.new_leaf(cb_taffy_style) else {
+                rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                return false;
+            };
+            let Some(taffy_m) = build(
+                tree,
+                m,
+                &mut taffy_tree,
+                &mut id_map,
+                &mut words,
+                &mut self.text_engine,
+                &mut local_ifc_items,
+                &local_styles,
+            ) else {
+                release_ifc_registry(&mut self.text_engine, &local_ifc_items);
+                rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                return false;
+            };
+            if taffy_tree.add_child(cb_taffy, taffy_m).is_err() {
+                release_ifc_registry(&mut self.text_engine, &local_ifc_items);
+                rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                return false;
+            }
+            if let Some(&(static_x, static_y)) = static_positions_for_roots.get(&m) {
+                if static_x.is_some() || static_y.is_some() {
+                    let Ok(mut patched_style) = taffy_tree.style(taffy_m).cloned() else {
+                        release_ifc_registry(&mut self.text_engine, &local_ifc_items);
+                        rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                        return false;
+                    };
+                    if let Some(sx) = static_x {
+                        patched_style.inset.left = taffy::style::LengthPercentageAuto::length(
+                            sx - cb_origin.0 - cb_border.left,
+                        );
+                    }
+                    if let Some(sy) = static_y {
+                        patched_style.inset.top = taffy::style::LengthPercentageAuto::length(
+                            sy - cb_origin.1 - cb_border.top,
+                        );
+                    }
+                    if taffy_tree.set_style(taffy_m, patched_style).is_err() {
+                        release_ifc_registry(&mut self.text_engine, &local_ifc_items);
+                        rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                        return false;
+                    }
+                }
+            }
+            let static_position_candidates = reparent_subtree_inset_positioned_nodes(
+                tree,
+                m,
+                &mut taffy_tree,
+                taffy_m,
+                &id_map,
+                &local_styles,
+                &local_ifc_items.static_positions,
+            );
+
+            let available = taffy::Size {
+                width: taffy::AvailableSpace::Definite(cb_size.0),
+                height: taffy::AvailableSpace::Definite(cb_size.1),
+            };
+            {
+                let mut measure = crate::inline::TextMeasure(&mut self.text_engine);
+                let _ = taffy_tree.compute_layout_with_measure_context(
+                    cb_taffy,
+                    available,
+                    &mut measure,
+                );
+                if deferred_cyclic_inline_sizes.is_empty()
+                    && apply_fit_content_widths(
+                        &mut taffy_tree,
+                        &id_map,
+                        &local_styles,
+                        initial_cb_width,
+                        |t, node, width| {
+                            t.compute_layout_with_measure_context(
+                                node,
+                                taffy::Size {
+                                    width,
+                                    height: taffy::AvailableSpace::MaxContent,
+                                },
+                                &mut measure,
+                            )
+                            .ok()?;
+                            t.layout(node).ok().map(|layout| layout.size.width)
+                        },
+                    )
+                {
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+                if resolve_inline_percentage_heights(
+                    tree,
+                    &mut taffy_tree,
+                    cb_taffy,
+                    &id_map,
+                    &local_styles,
+                    &local_definite_height_nodes,
+                ) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+                if repair_intrinsic_column_flex_negative_margins(
+                    &mut taffy_tree,
+                    &id_map,
+                    &local_styles,
+                ) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+                let _ = resolve_deferred_flex_inline_sizes(
+                    tree,
+                    &mut taffy_tree,
+                    &id_map,
+                    &mut local_styles,
+                    &deferred_cyclic_inline_sizes,
+                    root_fs,
+                    vw,
+                    vh,
+                    |t, resolved_styles, phase| match phase {
+                        DeferredFlexReflowPhase::Layout => {
+                            let _ = t.compute_layout_with_measure_context(
+                                cb_taffy,
+                                available,
+                                &mut measure,
+                            );
+                        }
+                        DeferredFlexReflowPhase::FitContent => {
+                            if apply_fit_content_widths(
+                                t,
+                                &id_map,
+                                resolved_styles,
+                                initial_cb_width,
+                                |t, node, width| {
+                                    t.compute_layout_with_measure_context(
+                                        node,
+                                        taffy::Size {
+                                            width,
+                                            height: taffy::AvailableSpace::MaxContent,
+                                        },
+                                        &mut measure,
+                                    )
+                                    .ok()?;
+                                    t.layout(node).ok().map(|layout| layout.size.width)
+                                },
+                            ) {
+                                let _ = t.compute_layout_with_measure_context(
+                                    cb_taffy,
+                                    available,
+                                    &mut measure,
+                                );
+                            }
+                        }
+                    },
+                );
+                if apply_multicol_balance(&mut taffy_tree, &local_ifc_items.multicol) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+                if apply_float_continuations(
+                    tree,
+                    &mut taffy_tree,
+                    &id_map,
+                    &local_styles,
+                    &local_ifc_items,
+                ) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+                if apply_full_span_column_subgrids(
+                    tree,
+                    &mut taffy_tree,
+                    &id_map,
+                    &local_styles,
+                    |t, node| {
+                        t.compute_layout_with_measure_context(
+                            node,
+                            taffy::Size {
+                                width: taffy::AvailableSpace::MaxContent,
+                                height: taffy::AvailableSpace::MaxContent,
+                            },
+                            &mut measure,
+                        )
+                        .ok()?;
+                        t.layout(node).ok().map(|layout| layout.size.width)
+                    },
+                ) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+                if !static_position_candidates.is_empty() {
+                    resolve_static_positions_and_reparent(
+                        &mut taffy_tree,
+                        &static_position_candidates,
+                    );
+                    let _ = taffy_tree.compute_layout_with_measure_context(
+                        cb_taffy,
+                        available,
+                        &mut measure,
+                    );
+                }
+            }
+
+            sync_resolved_percentage_padding(
+                &taffy_tree,
+                cb_taffy,
+                cb_size.0,
+                &id_map,
+                &[],
+                &mut local_styles,
+            );
+            let mut local_rects = HashMap::new();
+            let mut local_grid_overflow = HashMap::new();
+            let mut local_text_runs = HashMap::new();
+            let mut local_anon_rects: HashMap<usize, Rect> = HashMap::new();
+            let empty_generated: HashMap<taffy::NodeId, usize> = HashMap::new();
+            let mut empty_generated_rects: Vec<Option<Rect>> = Vec::new();
+            compute_absolute_rects(
+                &taffy_tree,
+                cb_taffy,
+                cb_origin.0,
+                cb_origin.1,
+                &id_map,
+                &words,
+                &mut local_rects,
+                &mut local_grid_overflow,
+                &mut local_text_runs,
+                &mut local_anon_rects,
+                &empty_generated,
+                &mut empty_generated_rects,
+            );
+
+            // Synthesize ordinary inline fragments for M's subtree only.
+            let mut local_inline_fragments = {
+                let subtree_styles_ref: HashMap<NodeId, crate::LayoutStyle> = nodes
+                    .iter()
+                    .filter_map(|id| local_styles.get(id).map(|s| (*id, s.clone())))
+                    .collect();
+                synthesize_ordinary_inline_fragments(
+                    &mut local_rects,
+                    &subtree_styles_ref,
+                    &self.text_engine,
+                )
+            };
+
+            // Resolve clips, translates, and transforms starting from parent P.
+            let (p_tx, p_ty) = self.translates.get(&parent).copied().unwrap_or((0.0, 0.0));
+            let p_transform = self
+                .transforms
+                .get(&parent)
+                .copied()
+                .unwrap_or(crate::Affine2::IDENTITY);
+            let p_inherited_clip = self.clip_rects.get(&parent).cloned().flatten();
+            let m_inherited_clip = match (self.styles.get(&parent), self.rects.get(&parent)) {
+                (Some(style), Some(rect))
+                    if style.overflow_hidden && !is_viewport_overflow_source(parent, &self.styles) =>
+                {
+                    let own = OverflowClip::for_box(rect, style, p_tx, p_ty);
+                    Some(match p_inherited_clip {
+                        Some(c) => c.intersect(own),
+                        None => own,
+                    })
+                }
+                _ => p_inherited_clip,
+            };
+            let mut local_clip_rects = HashMap::new();
+            let mut local_translates = HashMap::new();
+            let mut local_transforms = HashMap::new();
+            resolve_clip_rects(
+                tree,
+                m,
+                m_inherited_clip.clone(),
+                p_tx,
+                p_ty,
+                &local_rects,
+                &local_styles,
+                &mut local_clip_rects,
+                &mut local_translates,
+                p_transform,
+                &mut local_transforms,
+                root_fs,
+                viewport,
+            );
+
+            // Finalize shaped inline items in M's subtree.
+            let mut local_engine_indices: Vec<usize> = Vec::new();
+            for (nid, &idx) in &local_ifc_items.whole {
+                local_engine_indices.push(idx);
+                if let (Some(rect), Some(style)) = (local_rects.get(nid), local_styles.get(nid)) {
+                    let mut origin = crate::inline::content_origin(rect, style);
+                    let cw = crate::inline::content_width(rect, style);
+                    if let Some(
+                        va @ (crate::VerticalAlign::Middle | crate::VerticalAlign::Bottom),
+                    ) = style.vertical_align
+                    {
+                        let (_, th) = self.text_engine.measure(idx, Some(cw));
+                        let content_h = rect.height
+                            - style.padding.top
+                            - style.padding.bottom
+                            - style.border.top
+                            - style.border.bottom;
+                        let free = (content_h - th).max(0.0);
+                        origin.1 += if va == crate::VerticalAlign::Middle {
+                            free / 2.0
+                        } else {
+                            free
+                        };
+                    }
+                    let inherited = local_clip_rects.get(nid).cloned().flatten();
+                    let clip = if style.overflow_hidden {
+                        let (tx, ty) = local_translates.get(nid).copied().unwrap_or((0.0, 0.0));
+                        let own = OverflowClip::for_box(rect, style, tx, ty);
+                        Some(match inherited {
+                            Some(c) => c.intersect(own),
+                            None => own,
+                        })
+                    } else {
+                        inherited
+                    }
+                    .map(|clip| clip.viewport_rect(viewport));
+                    self.text_engine.finalize(idx, origin, cw, clip);
+                }
+            }
+            for (parent_nid, items) in &local_ifc_items.runs {
+                let inherited = local_clip_rects.get(parent_nid).cloned().flatten();
+                let clip = match (local_styles.get(parent_nid), local_rects.get(parent_nid)) {
+                    (Some(style), Some(prect)) if style.overflow_hidden => {
+                        let (tx, ty) = local_translates
+                            .get(parent_nid)
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        let own = OverflowClip::for_box(prect, style, tx, ty);
+                        Some(match inherited {
+                            Some(c) => c.intersect(own),
+                            None => own,
+                        })
+                    }
+                    _ => inherited,
+                }
+                .map(|clip| clip.viewport_rect(viewport));
+                for &idx in items {
+                    local_engine_indices.push(idx);
+                    if let Some(rect) = local_anon_rects.get(&idx) {
+                        self.text_engine
+                            .finalize(idx, (rect.x, rect.y), rect.width, clip);
+                    }
+                }
+            }
+            for (text_node, items) in &local_ifc_items.word_items {
+                let clip = local_clip_rects
+                    .get(text_node)
+                    .cloned()
+                    .flatten()
+                    .map(|clip| clip.viewport_rect(viewport));
+                for &idx in items {
+                    local_engine_indices.push(idx);
+                    if let Some(rect) = local_anon_rects.get(&idx) {
+                        self.text_engine
+                            .finalize(idx, (rect.x, rect.y), rect.width, clip);
+                    }
+                }
+            }
+
+            if self.text_engine.has_inline_owners_in(&local_engine_indices) {
+                let canonical = synthesize_shaped_inline_fragments_for(
+                    tree,
+                    &mut local_rects,
+                    &local_styles,
+                    &self.text_engine,
+                    &local_engine_indices,
+                );
+                if !canonical.is_empty() {
+                    let relative_offsets = canonical
+                        .keys()
+                        .filter_map(|&owner| {
+                            folded_inline_relative_offset(tree, owner, &local_rects, &local_styles)
+                                .filter(|offset| *offset != (0.0, 0.0))
+                                .map(|offset| (owner, offset))
+                        })
+                        .collect();
+                    self.text_engine
+                        .set_inline_owner_offsets_for(&local_engine_indices, &relative_offsets);
+                    local_inline_fragments.extend(canonical);
+                    local_clip_rects.clear();
+                    local_translates.clear();
+                    local_transforms.clear();
+                    resolve_clip_rects(
+                        tree,
+                        m,
+                        m_inherited_clip,
+                        p_tx,
+                        p_ty,
+                        &local_rects,
+                        &local_styles,
+                        &mut local_clip_rects,
+                        &mut local_translates,
+                        p_transform,
+                        &mut local_transforms,
+                        root_fs,
+                        viewport,
+                    );
+                    for (nid, &idx) in &local_ifc_items.whole {
+                        self.text_engine.set_clip(
+                            idx,
+                            shaped_item_clip(
+                                *nid,
+                                &local_rects,
+                                &local_styles,
+                                &local_clip_rects,
+                                &local_translates,
+                                viewport,
+                            ),
+                        );
+                    }
+                    for (parent_nid, items) in &local_ifc_items.runs {
+                        let clip = shaped_item_clip(
+                            *parent_nid,
+                            &local_rects,
+                            &local_styles,
+                            &local_clip_rects,
+                            &local_translates,
+                            viewport,
+                        );
+                        for &idx in items {
+                            self.text_engine.set_clip(idx, clip);
+                        }
+                    }
+                }
+            }
+
+            // Compute new viewport_fixed membership for M's subtree.
+            let mut local_viewport_fixed = HashSet::new();
+            let mut local_has_fixed_cb: HashMap<NodeId, bool> = HashMap::new();
+            let parent_fixed = viewport_fixed.contains(&parent);
+            for &id in nodes {
+                let p_fixed = if id == m {
+                    parent_fixed
+                } else {
+                    rendered_parent(tree, id)
+                        .is_some_and(|p| local_viewport_fixed.contains(&p))
+                };
+                let anc_cb = if id == m {
+                    ancestor_has_fixed_cb
+                } else {
+                    rendered_parent(tree, id)
+                        .and_then(|p| local_has_fixed_cb.get(&p).copied())
+                        .unwrap_or(ancestor_has_fixed_cb)
+                };
+                let style = local_styles.get(&id);
+                let starts_vf = style.is_some_and(|s| s.position_fixed && !anc_cb);
+                if p_fixed || starts_vf {
+                    local_viewport_fixed.insert(id);
+                }
+                let establishes = style.is_some_and(|s| s.containing_block_triggers != 0);
+                local_has_fixed_cb.insert(id, anc_cb || establishes);
+            }
+            let starts_viewport_fixed = local_viewport_fixed.contains(&m) && !parent_fixed;
+
+            // Check new root content_size invariance for non-viewport-fixed nodes.
+            let mut root_overflow_ok = true;
+            for &u in nodes {
+                if local_viewport_fixed.contains(&u) {
+                    continue;
+                }
+                if let Some(rect) = local_rects.get(&u).copied() {
+                    let visual = local_transforms
+                        .get(&u)
+                        .copied()
+                        .map(|t| t.map_rect(rect))
+                        .unwrap_or(rect);
+                    let visible = if let Some(clip) = local_clip_rects.get(&u).and_then(|c| c.as_ref()) {
+                        clip.intersect_rect(&visual)
+                    } else {
+                        Some(visual)
+                    };
+                    if let Some(vis) = visible {
+                        if vis.x + vis.width > content_size.0 || vis.y + vis.height > content_size.1 {
+                            root_overflow_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !root_overflow_ok {
+                release_ifc_registry(&mut self.text_engine, &local_ifc_items);
+                rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                return false;
+            }
+
+            // Compute local scrolling overflow bottom-up for M's subtree and
+            // verify M's new contribution does not enlarge any ancestor's
+            // node_content_size.
+            let mut local_overflow_bounds: HashMap<NodeId, Rect> = HashMap::new();
+            let mut local_node_content_size: HashMap<NodeId, (f32, f32)> = HashMap::new();
+            for &id in nodes.iter().rev() {
+                let rect = local_rects.get(&id).copied();
+                let style = local_styles.get(&id);
+                if rect.is_none()
+                    && !style.is_some_and(|s| s.display_contents && s.display != crate::Display::None)
+                {
+                    continue;
+                }
+                let visual = |r: Rect| {
+                    local_transforms
+                        .get(&id)
+                        .copied()
+                        .map(|t| t.map_rect(r))
+                        .unwrap_or(r)
+                };
+                let padding_rect = rect.map(|r| {
+                    style.map_or(r, |s| Rect {
+                        x: r.x + s.border.left,
+                        y: r.y + s.border.top,
+                        width: (r.width - s.border.left - s.border.right).max(0.0),
+                        height: (r.height - s.border.top - s.border.bottom).max(0.0),
+                    })
+                });
+                let visual_padding = padding_rect.map(visual);
+                let mut local = visual_padding;
+                if style.is_some_and(|s| {
+                    s.overflow_scroll_container && !s.overflow_propagated_to_viewport
+                }) {
+                    if let Some(grid) = local_grid_overflow.get(&id).copied() {
+                        let grid = visual(grid);
+                        local = Some(local.map_or(grid, |acc| acc.union(&grid)));
+                    }
+                }
+                for child in rendered_children(tree, id) {
+                    let Some(child_ov) = local_overflow_bounds.get(&child).copied() else {
+                        continue;
+                    };
+                    let contrib = clipped_child_overflow_contribution(
+                        child,
+                        child_ov,
+                        &local_styles,
+                        &local_rects,
+                        &local_transforms,
+                    );
+                    local = Some(local.map_or(contrib, |acc| acc.union(&contrib)));
+                }
+                if let Some(ov) = local {
+                    local_overflow_bounds.insert(id, ov);
+                }
+                let (Some(ov), Some(vp)) = (local, visual_padding) else {
+                    continue;
+                };
+                let mut content = (
+                    (ov.x + ov.width - vp.x).max(vp.width),
+                    (ov.y + ov.height - vp.y).max(vp.height),
+                );
+                if let Some(s) = style.filter(|s| s.overflow_scroll_container) {
+                    if content.0 > vp.width {
+                        content.0 += s.padding.right;
+                    }
+                    if content.1 > vp.height {
+                        content.1 += s.padding.bottom;
+                    }
+                }
+                local_node_content_size.insert(
+                    id,
+                    if style.is_some_and(|s| s.ignores_used_box_sizes()) {
+                        (0.0, 0.0)
+                    } else {
+                        content
+                    },
+                );
+            }
+            if let Some(m_ov) = local_overflow_bounds.get(&m).copied() {
+                let contrib = clipped_child_overflow_contribution(
+                    m,
+                    m_ov,
+                    &local_styles,
+                    &local_rects,
+                    &local_transforms,
+                );
+                if !overflow_contribution_within_scroll_ancestors(
+                    tree,
+                    parent,
+                    contrib,
+                    &self.styles,
+                    &self.rects,
+                    &self.transforms,
+                    scroll_tree,
+                ) {
+                    release_ifc_registry(&mut self.text_engine, &local_ifc_items);
+                    rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                    return false;
+                }
+            }
+
+            // Compute local scroll containers and movement_owner mapping.
+            let mut local_containers: Vec<(NodeId, Option<usize>, (f32, f32), (f32, f32), (f32, f32))> =
+                Vec::new();
+            let mut local_owner_by_node: HashMap<NodeId, Option<usize>> = HashMap::new();
+            let mut movement_owner_relative: Vec<(NodeId, Option<usize>)> =
+                Vec::with_capacity(nodes.len());
+            for &id in nodes {
+                let inherited_owner = if id == m {
+                    None
+                } else {
+                    rendered_parent(tree, id)
+                        .and_then(|p| local_owner_by_node.get(&p).copied())
+                        .flatten()
+                };
+                movement_owner_relative.push((id, inherited_owner));
+                let style = local_styles.get(&id);
+                let rect = local_rects.get(&id).copied();
+                let affine = local_transforms
+                    .get(&id)
+                    .is_some_and(|t| !t.is_translation());
+                let establishes = style.is_some_and(|s| {
+                    s.overflow_scroll_container
+                        && !s.overflow_propagated_to_viewport
+                        && !s.display_contents
+                }) && rect.is_some()
+                    && !affine;
+                let child_owner = if establishes {
+                    let s = style.expect("scroll container style");
+                    let r = rect.expect("scroll container rect");
+                    let client = (
+                        (r.width - s.border.left - s.border.right).max(0.0),
+                        (r.height - s.border.top - s.border.bottom).max(0.0),
+                    );
+                    let content = local_node_content_size.get(&id).copied().unwrap_or(client);
+                    let max_offset = (
+                        crate::quantized_scroll_range(content.0, client.0, 1.0),
+                        crate::quantized_scroll_range(content.1, client.1, 1.0),
+                    );
+                    let local_idx = local_containers.len();
+                    local_containers.push((id, inherited_owner, client, content, max_offset));
+                    Some(local_idx)
+                } else {
+                    inherited_owner
+                };
+                local_owner_by_node.insert(id, child_owner);
+            }
+
+            // Check scroll-container DOM-order compatibility before commit.
+            let old_sids: Vec<(NodeId, ScrollId)> = old_nodes_by_root
+                .get(&m)
+                .map(|old_nodes| {
+                    let mut pairs: Vec<(NodeId, ScrollId)> = old_nodes
+                        .iter()
+                        .filter_map(|&u| {
+                            scroll_tree
+                                .node_container
+                                .get(u.index())
+                                .copied()
+                                .flatten()
+                                .map(|sid| (u, sid))
+                        })
+                        .collect();
+                    pairs.sort_by_key(|(_, sid)| sid.index());
+                    pairs
+                })
+                .unwrap_or_default();
+            let reuse_existing_sids = if !local_containers.is_empty()
+                && old_sids.len() == local_containers.len()
+                && old_sids
+                    .iter()
+                    .zip(&local_containers)
+                    .all(|((old_n, _), (new_n, _, _, _, _))| old_n == new_n)
+            {
+                Some(old_sids.into_iter().map(|(_, sid)| sid).collect())
+            } else {
+                None
+            };
+
+            patched_roots.push(PatchedRootResult {
+                root: m,
+                parent,
+                nodes: nodes.clone(),
+                rects: local_rects,
+                grid_overflow: local_grid_overflow,
+                inline_fragments: local_inline_fragments,
+                clip_rects: local_clip_rects,
+                translates: local_translates,
+                transforms: local_transforms,
+                text_runs: local_text_runs,
+                ifc_items: local_ifc_items,
+                viewport_fixed: local_viewport_fixed,
+                overflow_bounds: local_overflow_bounds,
+                node_content_size: local_node_content_size,
+                movement_owner_relative,
+                starts_viewport_fixed,
+                containers: local_containers,
+                reuse_existing_sids,
+            });
+        }
+
+        // Verify DOM-order and tombstone-free safety for scroll containers
+        // before commit.
+        let mut reused_sids_set: HashSet<ScrollId> = HashSet::new();
+        for r in &patched_roots {
+            if let Some(sids) = &r.reuse_existing_sids {
+                reused_sids_set.extend(sids.iter().copied());
+            }
+        }
+        let mut all_old_nodes: HashSet<NodeId> = detached_purge_nodes;
+        for nodes in old_nodes_by_root.values() {
+            all_old_nodes.extend(nodes.iter().copied());
+        }
+        for r in &patched_roots {
+            all_old_nodes.extend(r.nodes.iter().copied());
+        }
+        // Check that removing old non-reused scroll containers never leaves an
+        // unreclaimed tombstone in the middle of scroll_tree.containers.
+        let max_surviving_sid_idx = scroll_tree
+            .containers
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(idx, c)| {
+                let node = c.node?;
+                let sid = ScrollId(idx as u32);
+                (!all_old_nodes.contains(&node) || reused_sids_set.contains(&sid)).then_some(idx)
+            })
+            .max()
+            .unwrap_or(0);
+        for &u in &all_old_nodes {
+            if let Some(sid) = scroll_tree
+                .node_container
+                .get(u.index())
+                .copied()
+                .flatten()
+            {
+                if !reused_sids_set.contains(&sid) && sid.index() < max_surviving_sid_idx {
+                    rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                    return false;
+                }
+            }
+        }
+
+        let roots_adding_containers: Vec<NodeId> = patched_roots
+            .iter()
+            .filter(|r| !r.containers.is_empty() && r.reuse_existing_sids.is_none())
+            .map(|r| r.root)
+            .collect();
+        if !roots_adding_containers.is_empty() {
+            // Unconditionally reject multiple roots appending new scroll
+            // containers in one batch so HashSet iteration order can never
+            // permute scroll_container_nodes() DOM order.
+            if roots_adding_containers.len() > 1 {
+                rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                return false;
+            }
+            if max_surviving_sid_idx > 0
+                && !is_trailing_element_in_dom(tree, roots_adding_containers[0], root_id)
+            {
+                rollback_patched_roots(&mut self.text_engine, &patched_roots);
+                return false;
+            }
+        }
+
+        // Phase G: Atomic commit (infallible).
+        // 1. Release old text_engine items and purge all old entries.
+        for &u in &all_old_nodes {
+            if let Some(idx) = self.ifc_items.remove(&u) {
+                self.text_engine.release_item(idx);
+            }
+            if let Some(items) = self.run_ifc_items.remove(&u) {
+                for idx in items {
+                    self.text_engine.release_item(idx);
+                }
+            }
+            if let Some(items) = self.word_ifc_items.remove(&u) {
+                for idx in items {
+                    self.text_engine.release_item(idx);
+                }
+            }
+            self.rects.remove(&u);
+            self.grid_overflow.remove(&u);
+            self.inline_fragments.remove(&u);
+            self.styles.remove(&u);
+            self.custom_properties.remove(&u);
+            self.clip_rects.remove(&u);
+            self.translates.remove(&u);
+            self.transforms.remove(&u);
+            self.text_runs.remove(&u);
+            viewport_fixed.remove(&u);
+            let idx = u.index();
+            if idx < scroll_tree.node_content_size.len() {
+                scroll_tree.node_content_size[idx] = None;
+            }
+            if idx < scroll_tree.overflow_bounds.len() {
+                scroll_tree.overflow_bounds[idx] = None;
+            }
+            if idx < scroll_tree.movement_owner.len() {
+                scroll_tree.movement_owner[idx] = None;
+            }
+            if idx < scroll_tree.node_container.len() {
+                if let Some(sid) = scroll_tree.node_container[idx] {
+                    if !reused_sids_set.contains(&sid) {
+                        scroll_tree.node_container[idx] = None;
+                        if let Some(slot) = scroll_tree.containers.get_mut(sid.index()) {
+                            *slot = ScrollContainer {
+                                node: None,
+                                parent: None,
+                                client_size: (0.0, 0.0),
+                                content_size: (0.0, 0.0),
+                                max_offset: (0.0, 0.0),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        while scroll_tree.containers.len() > 1
+            && scroll_tree
+                .containers
+                .last()
+                .is_some_and(|c| c.node.is_none())
+        {
+            scroll_tree.containers.pop();
+        }
+
+        // 3. Insert new entries for each patched live_root.
+        let max_new_index = patched_roots
+            .iter()
+            .flat_map(|r| r.nodes.iter().map(|id| id.index()))
+            .max();
+        if let Some(max_idx) = max_new_index {
+            let needed = max_idx + 1;
+            if scroll_tree.node_container.len() < needed {
+                scroll_tree.node_container.resize(needed, None);
+            }
+            if scroll_tree.node_content_size.len() < needed {
+                scroll_tree.node_content_size.resize(needed, None);
+            }
+            if scroll_tree.overflow_bounds.len() < needed {
+                scroll_tree.overflow_bounds.resize(needed, None);
+            }
+            if scroll_tree.movement_owner.len() < needed {
+                scroll_tree.movement_owner.resize(needed, None);
+            }
+        }
+        let mut dirty_overflow_parents: Vec<NodeId> = removed_roots.values().copied().collect();
+        for r in patched_roots {
+            dirty_overflow_parents.push(r.parent);
+            for &u in &r.nodes {
+                if let Some(style) = local_styles.remove(&u) {
+                    self.styles.insert(u, style);
+                }
+                if let Some(props) = local_custom_properties.remove(&u) {
+                    self.custom_properties.insert(u, props);
+                }
+            }
+            self.rects.extend(r.rects);
+            self.grid_overflow.extend(r.grid_overflow);
+            self.inline_fragments.extend(r.inline_fragments);
+            self.clip_rects.extend(r.clip_rects);
+            self.translates.extend(r.translates);
+            self.transforms.extend(r.transforms);
+            self.text_runs.extend(r.text_runs);
+            self.ifc_items.extend(r.ifc_items.whole);
+            self.run_ifc_items.extend(r.ifc_items.runs);
+            self.word_ifc_items.extend(r.ifc_items.word_items);
+            viewport_fixed.extend(r.viewport_fixed);
+
+            // Resolve parent scroll owner for M's subtree.
+            let root_owner = if r.starts_viewport_fixed {
+                None
+            } else {
+                scroll_tree
+                    .node_container
+                    .get(r.parent.index())
+                    .copied()
+                    .flatten()
+                    .or_else(|| {
+                        scroll_tree
+                            .movement_owner
+                            .get(r.parent.index())
+                            .copied()
+                            .flatten()
+                    })
+            };
+            let mut local_to_sid: Vec<ScrollId> = Vec::with_capacity(r.containers.len());
+            for (i, (node, local_parent, client, content, max_offset)) in
+                r.containers.into_iter().enumerate()
+            {
+                let parent_sid = match local_parent {
+                    Some(p_idx) => Some(local_to_sid[p_idx]),
+                    None => root_owner,
+                };
+                let container = ScrollContainer {
+                    node: Some(node),
+                    parent: parent_sid,
+                    client_size: client,
+                    content_size: content,
+                    max_offset,
+                };
+                let sid = if let Some(sids) = &r.reuse_existing_sids {
+                    let sid = sids[i];
+                    scroll_tree.containers[sid.index()] = container;
+                    sid
+                } else {
+                    let sid = ScrollId(scroll_tree.containers.len() as u32);
+                    scroll_tree.containers.push(container);
+                    sid
+                };
+                scroll_tree.node_container[node.index()] = Some(sid);
+                local_to_sid.push(sid);
+            }
+            for (id, rel_owner) in r.movement_owner_relative {
+                scroll_tree.movement_owner[id.index()] = match rel_owner {
+                    Some(local_idx) => Some(local_to_sid[local_idx]),
+                    None => root_owner,
+                };
+            }
+            for (id, bounds) in r.overflow_bounds {
+                scroll_tree.overflow_bounds[id.index()] = Some(bounds);
+            }
+            for (id, content) in r.node_content_size {
+                scroll_tree.node_content_size[id.index()] = Some(content);
+            }
+        }
+
+        if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
+            eprintln!(
+                "[timing] isolated-oof-patch live_roots={} removed_roots={}",
+                live_roots.len(),
+                removed_roots.len(),
+            );
+        }
+        // 4. Refresh ancestor `overflow_bounds` and `node_content_size` bottom-up
+        //    so CSSOM `scrollWidth`/`scrollHeight` on non-scroll ancestors (such
+        //    as `<body>` and `<html>`) stay exact when an OOF subtree mounts,
+        //    resizes, or unmounts beyond their padding box.
+        refresh_ancestor_overflow_bounds(
+            tree,
+            &dirty_overflow_parents,
+            &self.styles,
+            &self.rects,
+            &self.transforms,
+            &self.grid_overflow,
+            scroll_tree,
+        );
+        true
+    }
+}
+
+#[cfg(feature = "paint")]
+fn refresh_ancestor_overflow_bounds(
+    tree: &DomTree,
+    start_parents: &[NodeId],
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &HashMap<NodeId, Rect>,
+    transforms: &HashMap<NodeId, crate::Affine2>,
+    grid_overflow: &HashMap<NodeId, Rect>,
+    scroll_tree: &mut ScrollTree,
+) {
+    let mut ancestors_with_depth: HashMap<NodeId, usize> = HashMap::new();
+    for &start in start_parents {
+        let mut chain = Vec::new();
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = rendered_parent(tree, id);
+        }
+        let len = chain.len();
+        for (i, id) in chain.into_iter().enumerate() {
+            let depth = len - 1 - i;
+            ancestors_with_depth
+                .entry(id)
+                .and_modify(|d| *d = (*d).max(depth))
+                .or_insert(depth);
+        }
+    }
+    let mut ordered: Vec<(usize, NodeId)> = ancestors_with_depth
+        .into_iter()
+        .map(|(id, depth)| (depth, id))
+        .collect();
+    // Deepest first so every child's `overflow_bounds` is updated before its parent.
+    ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.index().cmp(&b.1.index())));
+
+    for (_, id) in ordered {
+        let rect = rects.get(&id).copied();
+        let style = styles.get(&id);
+        if rect.is_none()
+            && !style.is_some_and(|s| s.display_contents && s.display != crate::Display::None)
+        {
+            if id.index() < scroll_tree.overflow_bounds.len() {
+                scroll_tree.overflow_bounds[id.index()] = None;
+            }
+            continue;
+        }
+        let visual = |r: Rect| {
+            transforms
+                .get(&id)
+                .copied()
+                .map(|t| t.map_rect(r))
+                .unwrap_or(r)
+        };
+        let padding_rect = rect.map(|r| {
+            style.map_or(r, |s| Rect {
+                x: r.x + s.border.left,
+                y: r.y + s.border.top,
+                width: (r.width - s.border.left - s.border.right).max(0.0),
+                height: (r.height - s.border.top - s.border.bottom).max(0.0),
+            })
+        });
+        let visual_padding = padding_rect.map(visual);
+        let mut local = visual_padding;
+        if style.is_some_and(|s| s.overflow_scroll_container && !s.overflow_propagated_to_viewport) {
+            if let Some(grid) = grid_overflow.get(&id).copied() {
+                let grid = visual(grid);
+                local = Some(local.map_or(grid, |acc| acc.union(&grid)));
+            }
+        }
+        for child in rendered_children(tree, id) {
+            let Some(child_ov) = scroll_tree
+                .overflow_bounds
+                .get(child.index())
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            let contrib =
+                clipped_child_overflow_contribution(child, child_ov, styles, rects, transforms);
+            local = Some(local.map_or(contrib, |acc| acc.union(&contrib)));
+        }
+        if id.index() < scroll_tree.overflow_bounds.len() {
+            scroll_tree.overflow_bounds[id.index()] = local;
+        }
+        let (Some(local), Some(visual_padding)) = (local, visual_padding) else {
+            continue;
+        };
+        let mut content = (
+            (local.x + local.width - visual_padding.x).max(visual_padding.width),
+            (local.y + local.height - visual_padding.y).max(visual_padding.height),
+        );
+        if let Some(s) = style.filter(|s| s.overflow_scroll_container) {
+            if content.0 > visual_padding.width {
+                content.0 += s.padding.right;
+            }
+            if content.1 > visual_padding.height {
+                content.1 += s.padding.bottom;
+            }
+        }
+        if id.index() < scroll_tree.node_content_size.len() {
+            let final_content = if style.is_some_and(|s| s.ignores_used_box_sizes()) {
+                (0.0, 0.0)
+            } else {
+                content
+            };
+            if let Some(sid) = scroll_tree
+                .node_container
+                .get(id.index())
+                .copied()
+                .flatten()
+            {
+                if let Some(container) = scroll_tree.containers.get(sid.index()) {
+                    debug_assert_eq!(container.content_size, final_content);
+                }
+            }
+            scroll_tree.node_content_size[id.index()] = Some(final_content);
+        }
+    }
+}
+
+#[cfg(feature = "paint")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_isolated_oof_static_position(
+    tree: &DomTree,
+    layout: &DomLayout,
+    m: NodeId,
+    parent: NodeId,
+    m_style: &crate::LayoutStyle,
+    live_node_to_root: &HashMap<NodeId, NodeId>,
+    need_inline: bool,
+    need_block: bool,
+) -> Option<(Option<f32>, Option<f32>)> {
+    if !need_inline && !need_block {
+        return Some((None, None));
+    }
+    if m_style.direction == Some(taffy::Direction::Rtl) || crate::is_inline_level_box(m_style) {
+        return None;
+    }
+    if (need_inline && m_style.margin_auto[3]) || (need_block && m_style.margin_auto[0]) {
+        return None;
+    }
+    let p_style = layout.styles.get(&parent)?;
+    let p_taffy = to_taffy_style(p_style);
+    if p_style.display != crate::Display::Block
+        || p_taffy.display != taffy::style::Display::Block
+        || p_style.direction == Some(taffy::Direction::Rtl)
+        || p_style.scrollbar_gutters != 0
+        || p_style.align_content.is_some()
+        || p_style.is_table_box
+        || p_style.is_table_cell_box
+        || p_style.table_row_display.is_some()
+        || p_style.column_count.is_some_and(|c| c > 1)
+        || p_style.display_contents
+        || p_taffy.scrollbar_width != 0.0
+    {
+        return None;
+    }
+
+    // Fast path 1: M already existed as an OOF box under the same containing
+    // block with the same auto-inset axis. Its static position depends only on
+    // its unchanged parent / preceding siblings, so recover it in O(1).
+    let mut static_x: Option<f32> = None;
+    let mut static_y: Option<f32> = None;
+    if let (Some(&old_rect), Some(old_style)) = (layout.rects.get(&m), layout.styles.get(&m)) {
+        if matches!(old_style.position, Some(taffy::Position::Absolute))
+            && !old_style.static_position_inline
+            && old_style.position_fixed == m_style.position_fixed
+            && old_style.direction != Some(taffy::Direction::Rtl)
+        {
+            let old_has_inline = old_style.inset[1].is_some() || old_style.inset[3].is_some();
+            let old_has_block = old_style.inset[0].is_some() || old_style.inset[2].is_some();
+            if need_inline
+                && !old_has_inline
+                && !old_style.margin_auto[3]
+                && old_style.margin_percent[3].is_none()
+            {
+                static_x = Some(old_rect.x - old_style.margin.left);
+            }
+            if need_block
+                && !old_has_block
+                && !old_style.margin_auto[0]
+                && old_style.margin_percent[0].is_none()
+            {
+                static_y = Some(old_rect.y - old_style.margin.top);
+            }
+        }
+    }
+    if (!need_inline || static_x.is_some()) && (!need_block || static_y.is_some()) {
+        return Some((static_x, static_y));
+    }
+
+    // Fast path 2: Newly inserted OOF root (or axis switched from explicit
+    // inset to auto) inside an LTR pure-block parent. Compute the exact block
+    // static position matching Taffy's block layout pass.
+    if (need_inline && p_style.padding_percent[3].is_some())
+        || (need_block && p_style.padding_percent[0].is_some())
+        || p_style.before_pseudo.is_some()
+        || p_style.after_pseudo.is_some()
+        || p_style.before_content.is_some()
+        || p_style.after_content.is_some()
+        || matches!(
+            p_style.white_space,
+            Some(
+                crate::WhiteSpace::Pre
+                    | crate::WhiteSpace::PreWrap
+                    | crate::WhiteSpace::PreLine
+                    | crate::WhiteSpace::BreakSpaces
+            )
+        )
+    {
+        return None;
+    }
+    let p_rect = layout.rects.get(&parent)?;
+    let mut seen_m = false;
+    let mut prev_inflow: Option<NodeId> = None;
+    for sib in rendered_children(tree, parent) {
+        if sib == m {
+            seen_m = true;
+            continue;
+        }
+        if live_node_to_root.contains_key(&sib) {
+            continue;
+        }
+        let is_ignorable = tree
+            .with_node(sib, |node| match &node.data {
+                obscura_dom::tree::NodeData::Text { contents } => contents.trim().is_empty(),
+                obscura_dom::tree::NodeData::Comment { .. } => true,
+                _ => false,
+            })
+            .unwrap_or(false);
+        if is_ignorable {
+            if layout.text_runs.contains_key(&sib) {
+                return None;
+            }
+            continue;
+        }
+        if !tree.with_node(sib, |node| node.is_element()).unwrap_or(false) {
+            return None;
+        }
+        let sib_style = layout.styles.get(&sib)?;
+        if sib_style.display == crate::Display::None
+            || matches!(sib_style.position, Some(taffy::Position::Absolute))
+        {
+            continue;
+        }
+        if sib_style.float.is_some()
+            || sib_style.display_contents
+            || sib_style.is_table_box
+            || sib_style.is_table_cell_box
+            || sib_style.table_row_display.is_some()
+            || crate::is_inline_level_box(sib_style)
+        {
+            return None;
+        }
+        if !seen_m {
+            prev_inflow = Some(sib);
+        }
+    }
+    if !seen_m {
+        return None;
+    }
+
+    if need_inline && static_x.is_none() {
+        static_x = Some(p_rect.x + p_style.border.left + p_style.padding.left);
+    }
+    if need_block && static_y.is_none() {
+        static_y = Some(match prev_inflow {
+            None => p_rect.y + p_style.border.top + p_style.padding.top,
+            Some(prev) => {
+                let prev_rect = layout.rects.get(&prev)?;
+                let prev_style = layout.styles.get(&prev)?;
+                if prev_rect.height <= 0.0 {
+                    return None;
+                }
+                if prev_style.position == Some(taffy::Position::Relative)
+                    && (prev_style.inset[0].is_some() || prev_style.inset[2].is_some())
+                {
+                    return None;
+                }
+                let (pos, neg) = trailing_collapsible_bottom_margin_set(
+                    tree,
+                    layout,
+                    prev,
+                    live_node_to_root,
+                    0,
+                )?;
+                prev_rect.y + prev_rect.height + (pos + neg)
+            }
+        });
+    }
+    Some((static_x, static_y))
+}
+
+#[cfg(feature = "paint")]
+fn trailing_collapsible_bottom_margin_set(
+    tree: &DomTree,
+    layout: &DomLayout,
+    node: NodeId,
+    live_node_to_root: &HashMap<NodeId, NodeId>,
+    depth: usize,
+) -> Option<(f32, f32)> {
+    if depth > 64 {
+        return None;
+    }
+    let style = layout.styles.get(&node)?;
+    if style.margin_auto[2]
+        || style.margin_percent[2].is_some()
+        || style.padding_percent[2].is_some()
+    {
+        return None;
+    }
+    let pos = style.margin.bottom.max(0.0);
+    let neg = style.margin.bottom.min(0.0);
+
+    let taffy_style = to_taffy_style(style);
+    let is_scroll_container = taffy_style.overflow.x.is_scroll_container()
+        || taffy_style.overflow.y.is_scroll_container();
+    if style.legacy_center
+        || (style.display == crate::Display::Block
+            && taffy_style.display != taffy::style::Display::Block)
+        || style.aspect_ratio.is_some()
+        || effective_size_containment(style) == crate::ContainerType::Size
+        || (style.is_replaced_box && !rendered_children(tree, node).is_empty())
+    {
+        return None;
+    }
+    let definitely_stops = style.display != crate::Display::Block
+        || is_scroll_container
+        || style.padding.bottom > 0.0
+        || style.border.bottom > 0.0
+        || matches!(style.height, crate::Dimension::Px(_))
+        || style.float.is_some()
+        || style.is_inline_block
+        || style.is_replaced_box
+        || style.is_table_box
+        || style.is_table_cell_box
+        || style.table_row_display.is_some()
+        || style.column_count.is_some_and(|c| c > 1);
+    if definitely_stops {
+        return Some((pos, neg));
+    }
+    if style.before_pseudo.is_some()
+        || style.after_pseudo.is_some()
+        || style.before_content.is_some()
+        || style.after_content.is_some()
+        || style.align_content.is_some()
+        || matches!(
+            style.white_space,
+            Some(
+                crate::WhiteSpace::Pre
+                    | crate::WhiteSpace::PreWrap
+                    | crate::WhiteSpace::PreLine
+                    | crate::WhiteSpace::BreakSpaces
+            )
+        )
+    {
+        return None;
+    }
+
+    let mut last_inflow: Option<NodeId> = None;
+    for child in rendered_children(tree, node) {
+        if live_node_to_root.contains_key(&child) {
+            continue;
+        }
+        let is_ignorable = tree
+            .with_node(child, |n| match &n.data {
+                obscura_dom::tree::NodeData::Text { contents } => contents.trim().is_empty(),
+                obscura_dom::tree::NodeData::Comment { .. } => true,
+                _ => false,
+            })
+            .unwrap_or(false);
+        if is_ignorable {
+            if layout.text_runs.contains_key(&child) {
+                last_inflow = None;
+            }
+            continue;
+        }
+        if !tree.with_node(child, |n| n.is_element()).unwrap_or(false) {
+            last_inflow = None;
+            continue;
+        }
+        let c_style = layout.styles.get(&child)?;
+        if c_style.display == crate::Display::None
+            || matches!(c_style.position, Some(taffy::Position::Absolute))
+        {
+            continue;
+        }
+        if c_style.float.is_some()
+            || c_style.display_contents
+            || c_style.is_table_box
+            || c_style.is_table_cell_box
+            || c_style.table_row_display.is_some()
+        {
+            return None;
+        }
+        if crate::is_inline_level_box(c_style) {
+            if rendered_children(tree, child).into_iter().any(|grandchild| {
+                tree.with_node(grandchild, |n| n.is_element()).unwrap_or(true)
+            }) {
+                return None;
+            }
+            last_inflow = None;
+            continue;
+        }
+        last_inflow = Some(child);
+    }
+    let Some(last) = last_inflow else {
+        return Some((pos, neg));
+    };
+    if layout.rects.get(&last).is_none_or(|r| r.height <= 0.0) {
+        return None;
+    }
+    let (child_pos, child_neg) =
+        trailing_collapsible_bottom_margin_set(tree, layout, last, live_node_to_root, depth + 1)?;
+    let combined_pos = pos.max(child_pos);
+    let combined_neg = neg.min(child_neg);
+    if matches!(style.height, crate::Dimension::Percent(_))
+        && (combined_pos != pos || combined_neg != neg)
+    {
+        return None;
+    }
+    Some((combined_pos, combined_neg))
+}
+
+#[cfg(feature = "paint")]
+fn is_disallowed_isolated_oof_tag(local: &str) -> bool {
+    matches!(
+        local,
+        "style"
+            | "link"
+            | "base"
+            | "meta"
+            | "script"
+            | "title"
+            | "img"
+            | "picture"
+            | "source"
+            | "svg"
+            | "canvas"
+            | "video"
+            | "audio"
+            | "iframe"
+            | "embed"
+            | "object"
+            | "input"
+            | "select"
+            | "textarea"
+            | "button"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "caption"
+            | "colgroup"
+            | "col"
+            | "dialog"
+            | "details"
+            | "summary"
+            | "progress"
+            | "meter"
+            | "marquee"
+            | "slot"
+            | "template"
+    )
+}
+
+#[cfg(feature = "paint")]
+fn release_ifc_registry(engine: &mut crate::inline::TextEngine, ifc: &IfcRegistry) {
+    for &idx in ifc.whole.values() {
+        engine.release_item(idx);
+    }
+    for items in ifc.runs.values() {
+        for &idx in items {
+            engine.release_item(idx);
+        }
+    }
+    for items in ifc.word_items.values() {
+        for &idx in items {
+            engine.release_item(idx);
+        }
+    }
+}
+
+#[cfg(feature = "paint")]
+fn clipped_child_overflow_contribution(
+    child: NodeId,
+    child_overflow: Rect,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &HashMap<NodeId, Rect>,
+    transforms: &HashMap<NodeId, crate::Affine2>,
+) -> Rect {
+    if let Some(style) = styles.get(&child).filter(|style| {
+        style.overflow_hidden && !style.overflow_propagated_to_viewport && !style.display_contents
+    }) {
+        let border_box = rects
+            .get(&child)
+            .copied()
+            .map(|rect| {
+                transforms
+                    .get(&child)
+                    .copied()
+                    .map(|transform| transform.map_rect(rect))
+                    .unwrap_or(rect)
+            })
+            .unwrap_or(child_overflow);
+        let x0 = if style.clips_overflow_x() {
+            border_box.x
+        } else {
+            child_overflow.x
+        };
+        let x1 = if style.clips_overflow_x() {
+            border_box.x + border_box.width
+        } else {
+            child_overflow.x + child_overflow.width
+        };
+        let y0 = if style.clips_overflow_y() {
+            border_box.y
+        } else {
+            child_overflow.y
+        };
+        let y1 = if style.clips_overflow_y() {
+            border_box.y + border_box.height
+        } else {
+            child_overflow.y + child_overflow.height
+        };
+        Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        }
+    } else {
+        child_overflow
+    }
+}
+
+#[cfg(feature = "paint")]
+fn overflow_contribution_within_scroll_ancestors(
+    tree: &DomTree,
+    start_parent: NodeId,
+    contribution: Rect,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &HashMap<NodeId, Rect>,
+    transforms: &HashMap<NodeId, crate::Affine2>,
+    scroll_tree: &ScrollTree,
+) -> bool {
+    let mut check_x = true;
+    let mut check_y = true;
+    let c_right = contribution.x + contribution.width;
+    let c_bottom = contribution.y + contribution.height;
+    let mut cur = Some(start_parent);
+    while let Some(anc) = cur {
+        if !check_x && !check_y {
+            break;
+        }
+        let style = styles.get(&anc);
+        let is_scroll_ancestor = scroll_tree
+            .node_container
+            .get(anc.index())
+            .copied()
+            .flatten()
+            .is_some();
+        if is_scroll_ancestor {
+            if let Some(r) = rects.get(&anc).copied() {
+                let padding_rect = style.map_or(r, |s| Rect {
+                    x: r.x + s.border.left,
+                    y: r.y + s.border.top,
+                    width: (r.width - s.border.left - s.border.right).max(0.0),
+                    height: (r.height - s.border.top - s.border.bottom).max(0.0),
+                });
+                let vp = transforms
+                    .get(&anc)
+                    .copied()
+                    .map(|t| t.map_rect(padding_rect))
+                    .unwrap_or(padding_rect);
+                if check_x && c_right > vp.x + vp.width {
+                    return false;
+                }
+                if check_y && c_bottom > vp.y + vp.height {
+                    return false;
+                }
+            }
+        }
+        if let Some(s) = style.filter(|s| {
+            s.overflow_hidden && !s.overflow_propagated_to_viewport && !s.display_contents
+        }) {
+            if s.clips_overflow_x() {
+                check_x = false;
+            }
+            if s.clips_overflow_y() {
+                check_y = false;
+            }
+        }
+        cur = rendered_parent(tree, anc).filter(|&p| p != tree.document());
+    }
+    true
+}
+
+#[cfg(feature = "paint")]
+fn is_trailing_element_in_dom(tree: &DomTree, node: NodeId, root_id: NodeId) -> bool {
+    let mut cur = node;
+    while cur != root_id {
+        let Some(parent) = rendered_parent(tree, cur) else {
+            return false;
+        };
+        let siblings = element_children(tree, parent);
+        if siblings.last().copied() != Some(cur) {
+            return false;
+        }
+        cur = parent;
+    }
+    true
+}
+
+#[cfg(feature = "paint")]
+fn reparent_subtree_inset_positioned_nodes(
+    tree: &DomTree,
+    subtree_root: NodeId,
+    taffy_tree: &mut TaffyTree<usize>,
+    taffy_subtree_root: taffy::NodeId,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    static_positions: &HashMap<NodeId, taffy::NodeId>,
+) -> Vec<StaticPositionCandidate> {
+    let reverse: HashMap<NodeId, taffy::NodeId> = id_map
+        .iter()
+        .map(|(&taffy_id, &dom_id)| (dom_id, taffy_id))
+        .collect();
+    let mut nearest_abs_cb_for_children: HashMap<NodeId, taffy::NodeId> = HashMap::new();
+    let mut nearest_fixed_cb_for_children: HashMap<NodeId, taffy::NodeId> = HashMap::new();
+    let mut static_candidates = Vec::new();
+    nearest_abs_cb_for_children.insert(subtree_root, taffy_subtree_root);
+    nearest_fixed_cb_for_children.insert(subtree_root, taffy_subtree_root);
+
+    for dom_id in rendered_descendants(tree, subtree_root) {
+        let Some(style) = styles.get(&dom_id) else {
+            continue;
+        };
+        let parent = rendered_parent(tree, dom_id);
+        let inherited_abs_cb = parent
+            .and_then(|id| nearest_abs_cb_for_children.get(&id).copied())
+            .unwrap_or(taffy_subtree_root);
+        let inherited_fixed_cb = parent
+            .and_then(|id| nearest_fixed_cb_for_children.get(&id).copied())
+            .unwrap_or(taffy_subtree_root);
+        let own_box = reverse.get(&dom_id).copied();
+        let establishes_cb = style.establishes_positioning_containing_block();
+        let abs_child_cb = if style.position.is_some() || establishes_cb {
+            own_box.unwrap_or(inherited_abs_cb)
+        } else {
+            inherited_abs_cb
+        };
+        let fixed_child_cb = if establishes_cb {
+            own_box.unwrap_or(inherited_fixed_cb)
+        } else {
+            inherited_fixed_cb
+        };
+        nearest_abs_cb_for_children.insert(dom_id, abs_child_cb);
+        nearest_fixed_cb_for_children.insert(dom_id, fixed_child_cb);
+
+        if !matches!(style.position, Some(taffy::Position::Absolute)) {
+            continue;
+        }
+        let has_block_inset = style.inset[0].is_some() || style.inset[2].is_some();
+        let has_inline_inset = style.inset[1].is_some() || style.inset[3].is_some();
+        let Some(&child) = reverse.get(&dom_id) else {
+            continue;
+        };
+        let target = if style.position_fixed {
+            inherited_fixed_cb
+        } else {
+            inherited_abs_cb
+        };
+        let Some(current) = taffy_tree.parent(child) else {
+            continue;
+        };
+        let placeholder = static_positions.get(&dom_id).copied();
+        if current == target && placeholder.is_none() {
+            continue;
+        }
+        if !has_block_inset || !has_inline_inset {
+            static_candidates.push(StaticPositionCandidate {
+                child,
+                target,
+                placeholder,
+                inline_axis: !has_inline_inset,
+                block_axis: !has_block_inset,
+            });
+            continue;
+        }
+        if taffy_tree.remove_child(current, child).is_ok() {
+            let _ = taffy_tree.add_child(target, child);
+        }
+    }
+    static_candidates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3403,15 +6161,26 @@ enum RetainedStylePlan {
     Full,
 }
 
-fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>) {
+fn add_style_subtree_with_ancestors(
+    tree: &DomTree,
+    root: NodeId,
+    dirty: &mut HashSet<NodeId>,
+    include_context_ancestors: bool,
+) {
     dirty.insert(root);
     dirty.extend(tree.descendants(root));
-    // Rebuild the context chain too. A retained ancestor may carry a final
-    // post-layout Px repair (native controls, blockification, table/grid
-    // fixups) where a full pass would feed its specified Auto/inherit form to
-    // the fresh descendant's normalization. Ancestors are fresh individually;
-    // their unrelated sibling subtrees remain reusable.
-    dirty.extend(tree.ancestors(root));
+    if include_context_ancestors {
+        // Rebuild the context chain too. A retained ancestor may carry a final
+        // post-layout Px repair (native controls, blockification, table/grid
+        // fixups) where a full pass would feed its specified Auto/inherit form to
+        // the fresh descendant's normalization. Ancestors are fresh individually;
+        // their unrelated sibling subtrees remain reusable.
+        dirty.extend(tree.ancestors(root));
+    }
+}
+
+fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>) {
+    add_style_subtree_with_ancestors(tree, root, dirty, true);
 }
 
 fn add_container_query_reset_scopes(
@@ -3658,9 +6427,27 @@ fn add_relational_tree_invalidation(
     true
 }
 
-fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
-    dirty.insert(node);
-    dirty.extend(tree.ancestors(node));
+fn add_style_context_chain(
+    tree: &DomTree,
+    node: NodeId,
+    dirty: &mut HashSet<NodeId>,
+    include_context_ancestors: bool,
+) {
+    if include_context_ancestors {
+        dirty.insert(node);
+        dirty.extend(tree.ancestors(node));
+        return;
+    }
+    for candidate in std::iter::once(node).chain(tree.ancestors(node)) {
+        let depends_on_descendants = tree.borrow_node(candidate).is_some_and(|n| {
+            n.as_element().is_some_and(|element| {
+                matches!(element.local.as_ref(), "picture" | "button" | "select")
+            })
+        });
+        if depends_on_descendants {
+            dirty.insert(candidate);
+        }
+    }
 }
 
 fn add_table_row_child_scope(tree: &DomTree, parent: NodeId, dirty: &mut HashSet<NodeId>) {
@@ -3965,6 +6752,7 @@ fn add_empty_parent_scope(
     mutations: &[RetainedStyleMutation],
     dirty: &mut HashSet<NodeId>,
     checked_parents: &mut HashSet<NodeId>,
+    include_context_ancestors: bool,
 ) {
     if !checked_parents.insert(parent) {
         return;
@@ -3979,7 +6767,7 @@ fn add_empty_parent_scope(
     if invalidations.is_empty() || !empty_state_may_have_changed(tree, parent, mutations) {
         return;
     }
-    add_style_subtree(tree, parent, dirty);
+    add_style_subtree_with_ancestors(tree, parent, dirty, include_context_ancestors);
     if invalidations.iter().any(|invalidation| {
         invalidation
             .reaches
@@ -4000,6 +6788,15 @@ fn retained_style_plan(
     tree: &DomTree,
     sheet: &crate::css::Stylesheet,
     mutations: &[RetainedStyleMutation],
+) -> RetainedStylePlan {
+    retained_style_plan_internal(tree, sheet, mutations, true)
+}
+
+fn retained_style_plan_internal(
+    tree: &DomTree,
+    sheet: &crate::css::Stylesheet,
+    mutations: &[RetainedStyleMutation],
+    include_context_ancestors: bool,
 ) -> RetainedStylePlan {
     let mut dirty = HashSet::new();
     let mut batched_insert_parents = HashSet::new();
@@ -4060,17 +6857,18 @@ fn retained_style_plan(
                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
-                    add_style_subtree(tree, node, &mut dirty);
+                    add_style_subtree_with_ancestors(tree, node, &mut dirty, include_context_ancestors);
                     if let Some(parent) = old_parent {
-                        add_style_context_chain(tree, parent, &mut dirty);
+                        add_style_context_chain(tree, parent, &mut dirty, include_context_ancestors);
                         add_table_row_child_scope(tree, parent, &mut dirty);
                         add_removed_structural_scopes(tree, map, node, parent, &mut dirty);
                         add_removed_sibling_scopes(tree, map, parent, &mut dirty);
                         add_empty_parent_scope(
                             tree, map, parent, mutations, &mut dirty, &mut checked_empty_parents,
+                            include_context_ancestors,
                         );
                     }
-                    add_style_context_chain(tree, new_parent, &mut dirty);
+                    add_style_context_chain(tree, new_parent, &mut dirty, include_context_ancestors);
                     add_table_row_child_scope(tree, new_parent, &mut dirty);
                     add_inserted_structural_scopes(
                         tree, map, node, new_parent,
@@ -4080,9 +6878,14 @@ fn retained_style_plan(
                     add_inserted_sibling_scopes(tree, map, node, new_parent, &mut dirty);
                     add_empty_parent_scope(
                         tree, map, new_parent, mutations, &mut dirty, &mut checked_empty_parents,
+                        include_context_ancestors,
                     );
                 }
-                TreeStyleMutation::Remove { node, old_parent } => {
+                TreeStyleMutation::Remove {
+                    node,
+                    old_parent,
+                    had_next_element_sibling,
+                } => {
                     if subtree_contains_style_element(tree, node)
                         || node_is_style_text(tree, node, Some(old_parent))
                     {
@@ -4098,12 +6901,18 @@ fn retained_style_plan(
                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
-                    add_style_context_chain(tree, old_parent, &mut dirty);
+                    add_style_context_chain(tree, old_parent, &mut dirty, include_context_ancestors);
                     add_table_row_child_scope(tree, old_parent, &mut dirty);
-                    add_removed_structural_scopes(tree, map, node, old_parent, &mut dirty);
-                    add_removed_sibling_scopes(tree, map, old_parent, &mut dirty);
+                    let was_element = tree.with_node(node, |n| n.is_element()).unwrap_or(true);
+                    if was_element {
+                        add_removed_structural_scopes(tree, map, node, old_parent, &mut dirty);
+                        if had_next_element_sibling {
+                            add_removed_sibling_scopes(tree, map, old_parent, &mut dirty);
+                        }
+                    }
                     add_empty_parent_scope(
                         tree, map, old_parent, mutations, &mut dirty, &mut checked_empty_parents,
+                        include_context_ancestors,
                     );
                 }
                 TreeStyleMutation::Text { node, parent } => {
@@ -4120,9 +6929,10 @@ fn retained_style_plan(
                         return RetainedStylePlan::Full;
                     }
                     if let Some(parent) = parent {
-                        add_style_context_chain(tree, parent, &mut dirty);
+                        add_style_context_chain(tree, parent, &mut dirty, include_context_ancestors);
                         add_empty_parent_scope(
                             tree, map, parent, mutations, &mut dirty, &mut checked_empty_parents,
+                            include_context_ancestors,
                         );
                     } else {
                         dirty.insert(node);
@@ -4147,7 +6957,12 @@ fn retained_style_plan(
                 // Mapped hints and native-control sizing enter the mutable
                 // LayoutStyle graph. Re-cascade from specified values before
                 // post-cascade used-value repair runs again.
-                add_style_subtree(tree, mutation.node, &mut dirty);
+                add_style_subtree_with_ancestors(
+                    tree,
+                    mutation.node,
+                    &mut dirty,
+                    include_context_ancestors,
+                );
             }
             RetainedAttributeMutationKind::Selector => {}
         }
@@ -4204,7 +7019,12 @@ fn retained_style_plan(
             if reaches.contains(crate::css::InvalidationReaches::SELF)
                 || reaches.contains(crate::css::InvalidationReaches::DESCENDANTS)
             {
-                add_style_subtree(tree, mutation.node, &mut dirty);
+                add_style_subtree_with_ancestors(
+                    tree,
+                    mutation.node,
+                    &mut dirty,
+                    include_context_ancestors,
+                );
             }
             if reaches.contains(crate::css::InvalidationReaches::SIBLINGS) {
                 add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
@@ -5625,34 +8445,54 @@ fn layout_dom_once(
                 .is_some_and(crate::inline::text_may_need_emoji_font)
     });
 
-    // The leaf context is the index of a cosmic-text inline formatting
-    // context in `engine`; leaves without text carry no context.
-    let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
-    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
-    let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
-    let mut engine =
-        crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, needs_emoji_font);
-    let mut ifc_items = IfcRegistry::default();
-
     // The document node itself is not an element; lay out from the first
     // element descendant (the <html> root).
     let root = descendants
         .into_iter()
         .find(|id| tree.with_node(*id, |node| node.is_element()).unwrap_or(false));
 
-    let mut rects = HashMap::new();
-    let mut grid_overflow = HashMap::new();
-    let mut inline_fragments = HashMap::new();
-    let mut text_runs = HashMap::new();
-    // Final absolute rects of anonymous inline-run leaves, keyed by the
-    // engine item index (they have no DOM id to key `rects` by).
-    let mut anon_rects: HashMap<usize, Rect> = HashMap::new();
-    let mut generated_rects: Vec<Option<Rect>> = Vec::new();
+    let mut definite_height_nodes = HashSet::new();
+    let root_fs = run_top_down_style_pass(
+        tree,
+        root,
+        viewport,
+        fresh_styles.as_ref(),
+        None,
+        &mut styles,
+        &mut definite_height_nodes,
+    );
+    finish_layout_dom_once(
+        tree,
+        root,
+        viewport,
+        intrinsic,
+        fonts,
+        needs_emoji_font,
+        styles,
+        custom_properties,
+        definite_height_nodes,
+        root_fs,
+        signature,
+        query_stats,
+        cascade_time,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_top_down_style_pass(
+    tree: &DomTree,
+    root: Option<NodeId>,
+    viewport: (f32, f32),
+    fresh_styles: Option<&HashSet<NodeId>>,
+    reused_walk_filter: Option<&HashSet<NodeId>>,
+    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    definite_height_nodes: &mut HashSet<NodeId>,
+) -> f32 {
+    let mut resolved_root_fs = 16.0;
     if let Some(root_id) = root {
         let initial_cb = initial_containing_block(viewport,
             styles.get(&root_id).map_or(0, |style| style.scrollbar_gutters));
         let initial_cb_width = initial_cb.width;
-        let initial_cb_x = initial_cb.x;
         // Top-down inheritance of the properties CSS inherits by default.
         #[derive(Clone)]
         struct Inherited {
@@ -5804,7 +8644,7 @@ fn layout_dom_once(
         // containing-block chain. Merely retaining `height:Percent` is not
         // sufficient: under an auto-height containing block it computes to
         // auto and must never become a post-layout percentage basis.
-        let mut definite_height_nodes = HashSet::new();
+        resolved_root_fs = root_fs;
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
             // Default the child containing-block width to this element's own
@@ -6021,7 +8861,9 @@ fn layout_dom_once(
                 inh.cb_height_definite = child_cb_height_definite;
                 inh.cb_height_deferred = child_cb_height_deferred;
                 for child in style_children(tree, id).into_iter().rev() {
-                    queue.push((child, inh.clone()));
+                    if reused_walk_filter.is_none_or(|allowed| allowed.contains(&child)) {
+                        queue.push((child, inh.clone()));
+                    }
                 }
                 continue;
             }
@@ -6848,9 +9690,60 @@ fn layout_dom_once(
             inh.cb_height_definite = child_cb_height_definite;
             inh.cb_height_deferred = child_cb_height_deferred;
             for child in style_children(tree, id).into_iter().rev() {
-                queue.push((child, inh.clone()));
+                if reused_walk_filter.is_none_or(|allowed| allowed.contains(&child)) {
+                    queue.push((child, inh.clone()));
+                }
             }
         }
+    }
+    resolved_root_fs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_layout_dom_once(
+    tree: &DomTree,
+    root: Option<NodeId>,
+    viewport: (f32, f32),
+    intrinsic: &ReplacedIntrinsicMap,
+    fonts: &[crate::inline::WebFont],
+    needs_emoji_font: bool,
+    mut styles: HashMap<NodeId, crate::LayoutStyle>,
+    custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    definite_height_nodes: HashSet<NodeId>,
+    root_fs: f32,
+    signature: Option<crate::css::ContainerDecisionSignature>,
+    query_stats: crate::css::ContainerQueryStats,
+    cascade_time: std::time::Duration,
+) -> (
+    DomLayout,
+    Option<crate::css::ContainerDecisionSignature>,
+    crate::css::ContainerQueryStats,
+    std::time::Duration,
+) {
+    // The leaf context is the index of a cosmic-text inline formatting
+    // context in `engine`; leaves without text carry no context.
+    let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
+    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
+    let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
+    let mut engine =
+        crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, needs_emoji_font);
+    let mut ifc_items = IfcRegistry::default();
+
+    let mut rects = HashMap::new();
+    let mut grid_overflow = HashMap::new();
+    let mut inline_fragments = HashMap::new();
+    let mut text_runs = HashMap::new();
+    // Final absolute rects of anonymous inline-run leaves, keyed by the
+    // engine item index (they have no DOM id to key `rects` by).
+    let mut anon_rects: HashMap<usize, Rect> = HashMap::new();
+    let mut generated_rects: Vec<Option<Rect>> = Vec::new();
+    let vw = viewport.0 / 100.0;
+    let vh = viewport.1 / 100.0;
+    if let Some(root_id) = root {
+        let initial_cb = initial_containing_block(viewport,
+            styles.get(&root_id).map_or(0, |style| style.scrollbar_gutters));
+        let initial_cb_width = initial_cb.width;
+        let initial_cb_x = initial_cb.x;
 
         // Root/body overflow propagated to the viewport leaves the source
         // element itself overflow-visible for Taffy and BFC decisions.
@@ -8371,8 +11264,42 @@ fn synthesize_shaped_inline_fragments(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
 ) -> HashMap<NodeId, Vec<Rect>> {
+    synthesize_shaped_inline_fragments_from_items(
+        tree,
+        rects,
+        styles,
+        engine,
+        engine.inline_owner_line_fragments(),
+    )
+}
+
+#[cfg(feature = "paint")]
+fn synthesize_shaped_inline_fragments_for(
+    tree: &DomTree,
+    rects: &mut HashMap<NodeId, Rect>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &crate::inline::TextEngine,
+    indices: &[usize],
+) -> HashMap<NodeId, Vec<Rect>> {
+    synthesize_shaped_inline_fragments_from_items(
+        tree,
+        rects,
+        styles,
+        engine,
+        engine.inline_owner_line_fragments_for(indices),
+    )
+}
+
+#[cfg(feature = "paint")]
+fn synthesize_shaped_inline_fragments_from_items(
+    tree: &DomTree,
+    rects: &mut HashMap<NodeId, Rect>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &crate::inline::TextEngine,
+    line_fragments: Vec<crate::inline::InlineOwnerLineFragment>,
+) -> HashMap<NodeId, Vec<Rect>> {
     let mut fragments: HashMap<NodeId, Vec<((usize, usize), Rect)>> = HashMap::new();
-    for shaped in engine.inline_owner_line_fragments() {
+    for shaped in line_fragments {
         let Some(style) = styles.get(&shaped.owner) else {
             continue;
         };
@@ -19924,6 +22851,7 @@ mod tests {
             TreeStyleMutation::Remove {
                 node: removed,
                 old_parent: rows,
+                had_next_element_sibling: true,
             },
             Incremental,
         );
@@ -20281,6 +23209,7 @@ mod tests {
                 TreeStyleMutation::Remove {
                     node: removed,
                     old_parent: host,
+                    had_next_element_sibling: true,
                 },
                 Incremental,
             );
@@ -20314,6 +23243,7 @@ mod tests {
             TreeStyleMutation::Remove {
                 node: signal,
                 old_parent: host,
+                had_next_element_sibling: true,
             },
             Incremental,
         );
@@ -20410,7 +23340,7 @@ mod tests {
                 }
                 "remove" => {
                     tree.remove_child(signal);
-                    TreeStyleMutation::Remove { node: signal, old_parent: host }
+                    TreeStyleMutation::Remove { node: signal, old_parent: host, had_next_element_sibling: true }
                 }
                 _ => {
                     tree.append_child(destination, signal);
@@ -20577,7 +23507,7 @@ mod tests {
                 TreeStyleMutation::Insert {
                     node: child, old_parent: Some(wrapper), new_parent: answer,
                 }.into(),
-                TreeStyleMutation::Remove { node: wrapper, old_parent: answer }.into(),
+                TreeStyleMutation::Remove { node: wrapper, old_parent: answer, had_next_element_sibling: true }.into(),
             ];
             if reinsert {
                 tree.append_child(answer, wrapper);

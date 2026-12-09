@@ -2117,8 +2117,24 @@ fn retained_style_mutation(
             )
         }
         "remove_child" => {
-            let old_parent = dom.with_node(node, |node| node.parent)??;
-            Some(obscura_render::TreeStyleMutation::Remove { node, old_parent }.into())
+            let (old_parent, was_element) =
+                dom.with_node(node, |node| (node.parent, node.is_element()))?;
+            let old_parent = old_parent?;
+            let had_next_element_sibling = was_element
+                && dom
+                    .children(old_parent)
+                    .into_iter()
+                    .skip_while(|&child| child != node)
+                    .skip(1)
+                    .any(|child| dom.with_node(child, |n| n.is_element()).unwrap_or(false));
+            Some(
+                obscura_render::TreeStyleMutation::Remove {
+                    node,
+                    old_parent,
+                    had_next_element_sibling,
+                }
+                .into(),
+            )
         }
         "insert_before" => {
             let reference = NodeId::new(arg2.parse::<u32>().ok()?);

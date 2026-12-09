@@ -1390,6 +1390,9 @@ pub struct PreparedRender {
     root_font_size: f32,
     base_url: Option<String>,
     has_dynamic_fonts: bool,
+    has_query_containers: bool,
+    shadow_root_generation: u64,
+    isolated_oof_patch_count: u64,
     content_size: (f32, f32),
     viewport_fixed: std::collections::HashSet<obscura_dom::tree::NodeId>,
     sticky: crate::StickyLayout,
@@ -1605,6 +1608,12 @@ impl PreparedRender {
 
     pub fn layout(&self) -> &crate::DomLayout {
         &self.layout
+    }
+
+    /// Number of consecutive incremental isolated out-of-flow subtree patches
+    /// applied to this prepared render without a full document layout rebuild.
+    pub fn isolated_oof_patch_count(&self) -> u64 {
+        self.isolated_oof_patch_count
     }
 
     pub fn content_size(&self) -> (f32, f32) {
@@ -3688,6 +3697,41 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
             }
         }
     }
+    if previous.viewport == viewport
+        && previous.base_url.as_deref() == base_url
+        && !previous.has_dynamic_fonts
+        && dynamic_fonts.is_empty()
+        && previous.shadow_root_generation == tree.shadow_root_generation()
+        && !mutations.is_empty()
+        && previous.query_seed.is_none()
+        && (!sample_changed
+            || (forward_document_sample
+                && !previous.has_active_css_animations()
+                && animation_timeline.waapi_nodes().is_empty()))
+    {
+        let selected_images = &previous.selected_images;
+        if previous.layout.try_patch_isolated_out_of_flow_subtrees(
+            tree,
+            viewport,
+            stylesheet_cache,
+            mutations,
+            animation_sample,
+            animation_timeline,
+            previous.has_query_containers,
+            previous.content_size,
+            &mut previous.viewport_fixed,
+            &previous.sticky,
+            &mut previous.scroll_tree,
+            |id| selected_images.contains_key(&id),
+        ) {
+            if sample_changed {
+                previous.animation_sample.time = animation_sample.time;
+            }
+            previous.isolated_oof_patch_count =
+                previous.isolated_oof_patch_count.saturating_add(1);
+            return Some(previous);
+        }
+    }
     // A query-disabled seed can contain a different animation owner than the
     // converged layout. Always resample its named CSS animations, including
     // provisionally hidden ones, against the current document timeline.
@@ -3900,6 +3944,12 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         root_font_size,
         base_url: base_url.map(str::to_string),
         has_dynamic_fonts: !dynamic_fonts.is_empty(),
+        has_query_containers: laid.styles.values().any(|style| {
+            style.container_type != crate::ContainerType::Normal
+                || !style.container_names.is_empty()
+        }),
+        shadow_root_generation: tree.shadow_root_generation(),
+        isolated_oof_patch_count: 0,
         content_size: derived.content_size,
         viewport_fixed: derived.viewport_fixed,
         sticky: derived.sticky,
@@ -14485,7 +14535,7 @@ mod tests {
         }.into()], 1.0);
         assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(40.0));
         tree.remove_child(item);
-        case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right}.into()], 2.0);
+        case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right, had_next_element_sibling: true}.into()], 2.0);
         let seed = case.previous.as_ref().unwrap().query_seed.as_ref().unwrap();
         assert!(!seed.styles.contains_key(&item));
         assert!(!seed.styles.contains_key(&leaf));
@@ -14502,8 +14552,8 @@ mod tests {
         tree.remove_child(kept);
         tree.remove_child(item);
         case.flush(&tree, &[
-            crate::dom::TreeStyleMutation::Remove {node:kept, old_parent:right}.into(),
-            crate::dom::TreeStyleMutation::Remove {node:item, old_parent:left}.into(),
+            crate::dom::TreeStyleMutation::Remove {node:kept, old_parent:right, had_next_element_sibling: true}.into(),
+            crate::dom::TreeStyleMutation::Remove {node:item, old_parent:left, had_next_element_sibling: true}.into(),
         ], 4.0);
         assert!(case.previous.as_ref().unwrap().query_seed.is_none());
         tree.append_child(right, item);
